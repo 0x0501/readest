@@ -62,13 +62,35 @@ export const readPageSpeed = (ext: unknown): PageSpeed[] | undefined => {
 const speedOf = (ext: unknown) =>
   typeof ext === 'string' ? readPageSpeed(JSON.parse(ext)) : undefined;
 
-/**
- * Per-tab singleton open promise. OPFS permits only ONE access handle per file
- * across the whole origin, so a second `connect()` to statistics.db throws
- * `NoModificationAllowedError`. Every ReadingStatsTracker instance (and split-
- * view books) must therefore share a single connection — we memoise the open
- * and never thrash it.
- */
+class WebStatisticsDatabase implements DatabaseService {
+  constructor(private readonly appService: AppService) {}
+
+  run<Result>(work: (db: DatabaseService) => Promise<Result>): Promise<Result> {
+    return navigator.locks.request('readest:statistics.db', async () => {
+      const db = await this.appService.openDatabase('statistics', 'statistics.db', 'Data');
+      try {
+        return await work(db);
+      } finally {
+        await db.close();
+      }
+    });
+  }
+
+  select<Row extends DatabaseRow>(sql: string, params?: unknown[]) {
+    return this.run((db) => db.select<Row>(sql, params));
+  }
+
+  execute(sql: string, params?: unknown[]) {
+    return this.run((db) => db.execute(sql, params));
+  }
+
+  batch(statements: string[]) {
+    return this.run((db) => db.batch(statements));
+  }
+
+  async close() {}
+}
+
 let sharedDb: Promise<StatisticsDb> | null = null;
 let lifecycleBound = false;
 
@@ -95,8 +117,10 @@ export class StatisticsDb {
 
   private constructor(private readonly db: DatabaseService) {}
 
-  /** Production entry point — opens + migrates statistics.db (per-tab singleton). */
   static async open(appService: AppService): Promise<StatisticsDb> {
+    if (appService.appPlatform === 'web') {
+      return new StatisticsDb(new WebStatisticsDatabase(appService));
+    }
     bindLifecycle();
     if (!sharedDb) {
       const opening = (async () => {
@@ -128,6 +152,7 @@ export class StatisticsDb {
 
   /** Checkpoint, close the underlying connection, and reset the singleton. */
   async close(): Promise<void> {
+    if (this.db instanceof WebStatisticsDatabase) return;
     try {
       await this.checkpoint();
     } catch {
@@ -374,8 +399,8 @@ export class StatisticsDb {
   ): Promise<{ events: PageStatEvent[]; books: StatBook[] }> {
     // Under the write lock: an event and its speed are saved in two statements,
     // and a push that read the event alone would move its cursor past the speed.
-    const rows = await this.exclusive(() =>
-      this.db.select<DatabaseRow>(
+    const rows = await this.exclusive((stats) =>
+      stats.db.select<DatabaseRow>(
         `SELECT b.md5 AS bookMd5, b.title AS title, b.authors AS authors,
               p.page AS page, p.start_time AS startTime, p.duration AS duration,
               p.total_pages AS totalPages, x.ext AS ext
@@ -414,13 +439,16 @@ export class StatisticsDb {
   // one's still-open BEGIN ("cannot start a transaction within a transaction",
   // Sentry READEST-N). The per-op native lock can't make a multi-statement
   // transaction atomic on its own, so pulls and deletions run one at a time.
-  private async exclusive<T>(work: () => Promise<T>): Promise<T> {
+  private async exclusive<T>(work: (stats: StatisticsDb) => Promise<T>): Promise<T> {
+    if (this.db instanceof WebStatisticsDatabase) {
+      return this.db.run((db) => work(StatisticsDb.from(db)));
+    }
     const prev = this.writeLock;
     let release!: () => void;
     this.writeLock = new Promise<void>((resolve) => (release = resolve));
     await prev;
     try {
-      return await work();
+      return await work(this);
     } finally {
       release();
     }
@@ -441,12 +469,12 @@ export class StatisticsDb {
 
   /** Delete every page event of a book, and its book row. */
   async deleteBook(md5: string): Promise<void> {
-    await this.exclusive(() => this.deleteEventsBefore(md5, Number.MAX_SAFE_INTEGER));
+    await this.exclusive((stats) => stats.deleteEventsBefore(md5, Number.MAX_SAFE_INTEGER));
   }
 
   /** Every page event of a book with its speed, oldest first. */
   async getBookEvents(md5: string): Promise<PageStatEvent[]> {
-    return this.exclusive(() => this.selectBookEvents(md5));
+    return this.exclusive((stats) => stats.selectBookEvents(md5));
   }
 
   private async selectBookEvents(md5: string): Promise<PageStatEvent[]> {
@@ -478,39 +506,39 @@ export class StatisticsDb {
    * row that is then deleted, or be deleted without being merged.
    */
   async recordEvents(book: StatBook, events: Omit<PageStatEvent, 'bookMd5'>[]): Promise<void> {
-    await this.exclusive(async () => {
-      const id = await this.upsertBook(book);
+    await this.exclusive(async (stats) => {
+      const id = await stats.upsertBook(book);
       for (const e of events) {
-        await this.insertPageEvent(id, e);
-        await this.insertPageSpeed(book.bookMd5, e);
+        await stats.insertPageEvent(id, e);
+        await stats.insertPageSpeed(book.bookMd5, e);
       }
-      await this.recomputeBookTotals(id);
+      await stats.recomputeBookTotals(id);
     });
   }
 
   async mergeBook(source: string, target: StatBook): Promise<void> {
-    await this.exclusive(async () => {
-      await this.db.execute('BEGIN');
+    await this.exclusive(async (stats) => {
+      await stats.db.execute('BEGIN');
       try {
-        const events = await this.selectBookEvents(source);
-        const id = await this.upsertBook(target);
+        const events = await stats.selectBookEvents(source);
+        const id = await stats.upsertBook(target);
         for (const e of events) {
-          await this.insertPageEvent(id, e);
-          await this.insertPageSpeed(target.bookMd5, e);
+          await stats.insertPageEvent(id, e);
+          await stats.insertPageSpeed(target.bookMd5, e);
         }
-        await this.recomputeBookTotals(id);
+        await stats.recomputeBookTotals(id);
         // Speed saved before it rode on page events (#8023), and a sample both
         // hold at the same moment stays once, like a page event.
-        await this.db.execute(
+        await stats.db.execute(
           `INSERT INTO readest_reading_speed (start_time_ms, book_md5, unit, count, duration_ms, lang)
            SELECT start_time_ms, ?, unit, count, duration_ms, lang FROM readest_reading_speed
            WHERE book_md5 = ? ON CONFLICT DO NOTHING`,
           [target.bookMd5, source],
         );
-        await this.deleteEventsBefore(source, Number.MAX_SAFE_INTEGER);
-        await this.db.execute('COMMIT');
+        await stats.deleteEventsBefore(source, Number.MAX_SAFE_INTEGER);
+        await stats.db.execute('COMMIT');
       } catch (err) {
-        await this.db.execute('ROLLBACK');
+        await stats.db.execute('ROLLBACK');
         throw err;
       }
     });
@@ -546,35 +574,35 @@ export class StatisticsDb {
 
   async applyRemoteEvents(books: StatBook[], events: PageStatEvent[]): Promise<void> {
     if (books.length === 0 && events.length === 0) return;
-    await this.exclusive(async () => {
+    await this.exclusive(async (stats) => {
       // One transaction for the whole pulled batch: a single commit instead of
       // O(rows) fsyncs, and the apply is atomic (a failed pull leaves no partial
       // state). Critical when a fresh device backfills tens of thousands of rows.
-      await this.db.execute('BEGIN');
+      await stats.db.execute('BEGIN');
       try {
         const idByMd5 = new Map<string, number>();
-        for (const b of books) idByMd5.set(b.bookMd5, await this.upsertBook(b));
+        for (const b of books) idByMd5.set(b.bookMd5, await stats.upsertBook(b));
         // Books referenced only by events (no metadata record) get a placeholder row.
         const touched = new Set<number>();
         for (const e of events) {
           let id = idByMd5.get(e.bookMd5);
           if (id === undefined) {
-            id = await this.ensureBookId(e.bookMd5);
+            id = await stats.ensureBookId(e.bookMd5);
             idByMd5.set(e.bookMd5, id);
           }
-          await this.insertPageEvent(id, e);
+          await stats.insertPageEvent(id, e);
           // From another device or a backup: keep only the speed this version can read.
-          await this.insertPageSpeed(e.bookMd5, { ...e, speed: readPageSpeed(e) });
+          await stats.insertPageSpeed(e.bookMd5, { ...e, speed: readPageSpeed(e) });
           touched.add(id);
         }
-        for (const id of touched) await this.recomputeBookTotals(id);
+        for (const id of touched) await stats.recomputeBookTotals(id);
         // A book whose statistics were deleted on another device (#7494).
         for (const b of books) {
-          if (b.deletedAt !== undefined) await this.deleteEventsBefore(b.bookMd5, b.deletedAt);
+          if (b.deletedAt !== undefined) await stats.deleteEventsBefore(b.bookMd5, b.deletedAt);
         }
-        await this.db.execute('COMMIT');
+        await stats.db.execute('COMMIT');
       } catch (err) {
-        await this.db.execute('ROLLBACK');
+        await stats.db.execute('ROLLBACK');
         throw err;
       }
     });

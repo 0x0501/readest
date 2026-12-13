@@ -7,6 +7,7 @@ export interface ReadestRuntimeConfig {
   translationFixedQuota?: number;
   fontBaseUrl?: string;
   selfHosted?: boolean;
+  translatorBaseUrl?: string;
 }
 
 declare global {
@@ -33,7 +34,20 @@ export const getRuntimeConfig = () =>
     ? undefined
     : (window.__READEST_RUNTIME_CONFIG ?? getSavedRuntimeConfig());
 
+export const normalizeTranslatorUrl = (value?: string): string | undefined => {
+  if (!value || !URL.canParse(value)) return undefined;
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    return undefined;
+  }
+  return url.href.replace(/\/+$/, '');
+};
+
 export const getServerRuntimeConfig = (): ReadestRuntimeConfig => ({
+  translatorBaseUrl:
+    process.env['SELF_HOSTED'] === 'true'
+      ? normalizeTranslatorUrl(process.env['TRANSLATOR_BASE_URL'])
+      : undefined,
   // Whether the sign-in page offers GitHub. It mirrors `githubProvider()` in
   // libs/auth/server.ts: a button for a provider the deployment has no
   // credentials for renders fine and can only fail on click.

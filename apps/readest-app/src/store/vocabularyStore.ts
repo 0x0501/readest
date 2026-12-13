@@ -58,6 +58,29 @@ const STATE_RANK: Record<VocabularyState, number> = { none: 0, learning: 1, mast
 
 let appServiceRef: AppService | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let tabChannel: BroadcastChannel | undefined;
+
+const mergeSavedWords = async (appService: AppService) => {
+  const saved = await readVocabularyFile(appService);
+  const current = useVocabularyStore.getState();
+  const entries = { ...current.entries };
+  let changed = false;
+  for (const word of saved) {
+    const local = entries[word.id];
+    if (!local) {
+      entries[word.id] = word;
+      changed = true;
+      continue;
+    }
+    const merged = mergeEntries(local, word);
+    if (local.dirty) merged.dirty = true;
+    if (JSON.stringify(merged) !== JSON.stringify(local)) {
+      entries[word.id] = merged;
+      changed = true;
+    }
+  }
+  if (changed) useVocabularyStore.setState({ entries, version: current.version + 1 });
+};
 
 // Writes run one at a time, each saving the list as it is when it starts, so
 // a slow earlier write can never land over a newer one. Nothing is written
@@ -65,8 +88,21 @@ let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let writeChain: Promise<void> = Promise.resolve();
 const saveNow = (): Promise<void> => {
   const run = writeChain.then(() => {
-    if (!appServiceRef || !useVocabularyStore.getState().loaded) return;
-    return writeVocabularyFile(appServiceRef, Object.values(useVocabularyStore.getState().entries));
+    const appService = appServiceRef;
+    if (!appService || !useVocabularyStore.getState().loaded) return;
+    const save = () =>
+      writeVocabularyFile(appService, Object.values(useVocabularyStore.getState().entries));
+    if (appService.appPlatform !== 'web') return save();
+    return navigator.locks.request(VOCABULARY_FILENAME, async () => {
+      try {
+        await mergeSavedWords(appService);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        await keepUnreadableCopy(appService);
+      }
+      await save();
+      tabChannel?.postMessage(null);
+    });
   });
   writeChain = run.catch(() => {});
   return run;
@@ -129,6 +165,13 @@ export const useVocabularyStore = create<VocabularyStore>((set, get) => {
     load: async (appService) => {
       appServiceRef = appService;
       if (get().loaded) return;
+      if (appService.appPlatform === 'web' && !tabChannel) {
+        tabChannel = new BroadcastChannel(VOCABULARY_FILENAME);
+        tabChannel.onmessage = () =>
+          mergeSavedWords(appService).catch((error) =>
+            console.warn('[vocabulary] failed to refresh', error),
+          );
+      }
       let list: VocabularyEntry[] = [];
       try {
         list = await readVocabularyFile(appService);

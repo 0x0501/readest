@@ -626,7 +626,12 @@ export class WebAppService extends BaseAppService {
     const db = await WebDatabaseService.open(opfsName, opts);
     const { migrate } = await import('./database/migrate');
     const { getMigrations } = await import('./database/migrations');
-    await migrate(db, getMigrations(schema));
+    try {
+      await migrate(db, getMigrations(schema));
+    } catch (error) {
+      await db.close();
+      throw error;
+    }
     return db;
   }
 

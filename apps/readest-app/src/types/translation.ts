@@ -11,6 +11,7 @@ export interface CustomTranslator {
   name: string;
   /** OpenAI-compatible base URL, e.g. https://api.openai.com/v1. Unused for DeepL. */
   baseUrl?: string;
+  viaReadest?: boolean;
   apiKey?: string;
   model?: string;
   temperature?: number;

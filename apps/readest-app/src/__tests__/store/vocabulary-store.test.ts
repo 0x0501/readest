@@ -33,9 +33,54 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe('vocabularyStore', () => {
+  it('receives another tab’s saved words and preserves concurrent edits on web', async () => {
+    const files: Record<string, string> = {};
+    const appService = Object.assign(makeAppService(files), { appPlatform: 'web' as const });
+    const notify = vi.fn();
+    let receive: (() => Promise<void>) | undefined;
+    vi.stubGlobal(
+      'BroadcastChannel',
+      class {
+        postMessage = notify;
+        set onmessage(handler: () => Promise<void>) {
+          receive = handler;
+        }
+      },
+    );
+    vi.stubGlobal('navigator', {
+      locks: { request: (_name: string, work: () => Promise<void>) => work() },
+    });
+    const store = useVocabularyStore.getState();
+    await store.load(appService);
+    files[VOCABULARY_FILENAME] = '{';
+    store.ensureEntry('first', 'en');
+    await store.flush();
+    expect(files[`${VOCABULARY_FILENAME}.bak`]).toBe('{');
+    expect(JSON.parse(files[VOCABULARY_FILENAME]!).entries[0].word).toBe('first');
+    notify.mockClear();
+    files[VOCABULARY_FILENAME] = JSON.stringify({ entries: [occurrenceEntry('reader')] });
+    await receive?.();
+    expect(useVocabularyStore.getState().entries['en:reader']).toBeDefined();
+    expect(notify).not.toHaveBeenCalled();
+    store.ensureEntry('local', 'en');
+    files[VOCABULARY_FILENAME] = JSON.stringify({
+      entries: [occurrenceEntry('reader'), occurrenceEntry('other')],
+    });
+    await store.flush();
+    const saved = JSON.parse(files[VOCABULARY_FILENAME]!).entries;
+    expect(saved.map((entry: { id: string }) => entry.id).sort()).toEqual([
+      'en:first',
+      'en:local',
+      'en:other',
+      'en:reader',
+    ]);
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
   it('folds case variants of a lookup into one entry with both sentences', () => {
     const { recordLookup } = useVocabularyStore.getState();
     recordLookup({ word: 'Serendipity', lang: 'en', occurrence: occurrence('A Serendipity.', 1) });

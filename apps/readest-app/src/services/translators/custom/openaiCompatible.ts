@@ -1,5 +1,5 @@
 import type { LanguageModel } from 'ai';
-import { getAIFetch } from '@/services/ai/utils/httpFetch';
+import { getTranslatorFetch } from './translatorFetch';
 import { getPromptTemplate } from '@/store/customTranslatorStore';
 import { md5Fingerprint } from '@/utils/md5';
 import type { CustomTranslator } from '@/types/translation';
@@ -82,7 +82,7 @@ const createChatModel = async (
     name: 'custom',
     baseURL: (config.baseUrl ?? '').replace(/\/+$/, ''),
     apiKey: config.apiKey || undefined,
-    fetch: getAIFetch(),
+    fetch: getTranslatorFetch(config),
     transformRequestBody: (body: Record<string, unknown>) => ({ ...body, ...fields }),
   }).chatModel(config.model ?? '');
 };

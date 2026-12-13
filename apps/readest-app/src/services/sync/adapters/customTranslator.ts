@@ -35,6 +35,7 @@ const toTranslator = (id: string, get: (key: string) => unknown): CustomTranslat
   const model = str(get('model'));
   const temperature = num(get('temperature'));
   if (baseUrl !== undefined) translator.baseUrl = baseUrl;
+  if (get('viaReadest') === true) translator.viaReadest = true;
   if (apiKey !== undefined) translator.apiKey = apiKey;
   if (model !== undefined) translator.model = model;
   if (temperature !== undefined) translator.temperature = temperature;
@@ -68,6 +69,7 @@ export const customTranslatorAdapter: ReplicaAdapter<CustomTranslator> = {
       updatedAt: t.updatedAt,
     };
     if (t.baseUrl !== undefined) fields['baseUrl'] = t.baseUrl;
+    fields['viaReadest'] = t.viaReadest ?? false;
     if (t.model !== undefined) fields['model'] = t.model;
     // Always sent, so clearing one reaches other devices: fields merge per key,
     // and a key left out keeps its old value there.

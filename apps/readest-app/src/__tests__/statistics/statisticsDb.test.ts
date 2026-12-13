@@ -468,6 +468,46 @@ describe('StatisticsDb', () => {
 });
 
 describe('StatisticsDb.open', () => {
+  it('releases the web file between operations and holds it through a whole pull', async () => {
+    const database = await freshStatsDb();
+    let locked = false;
+    const close = vi.fn(async () => {
+      expect(locked).toBe(true);
+    });
+    const openDatabase = vi.fn(async () => ({
+      execute: database.execute.bind(database),
+      select: database.select.bind(database),
+      batch: database.batch.bind(database),
+      close,
+    }));
+    const request = vi.fn(async (_name: string, work: () => Promise<unknown>) => {
+      locked = true;
+      try {
+        return await work();
+      } finally {
+        locked = false;
+      }
+    });
+    vi.stubGlobal('navigator', { locks: { request } });
+    const appService = { appPlatform: 'web', openDatabase } as unknown as AppService;
+    try {
+      const stats = await StatisticsDb.open(appService);
+      const book = { bookMd5: 'example', title: 'Example', authors: '' };
+      await stats.applyRemoteEvents(
+        [book],
+        [{ bookMd5: 'example', startTime: 1000, duration: 20, page: 1, totalPages: 2 }],
+      );
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(await stats.getReadingTotals()).toEqual({ books: 1, pages: 1, seconds: 20 });
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(close).toHaveBeenCalledTimes(2);
+      await stats.close();
+    } finally {
+      vi.unstubAllGlobals();
+      await database.close();
+    }
+  });
+
   it('retries after a transient singleton open failure', async () => {
     const db = await freshStatsDb();
     const error = new Error('transient open failure');

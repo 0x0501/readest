@@ -5,6 +5,8 @@ import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useCustomTranslatorStore } from '@/store/customTranslatorStore';
 import { buildCustomTranslator } from '@/services/translators/custom';
+import { getTranslatorFetch } from '@/services/translators/custom/translatorFetch';
+import { getRuntimeConfig, normalizeTranslatorUrl } from '@/services/runtimeConfig';
 import { isOnDeviceLLMSupported } from '@/services/translators/custom/onDevice';
 import { getOnDeviceLLMStatus } from '@/utils/bridge';
 import { fetchOpenRouterModels } from '@/services/ai/providers/OpenRouterProvider';
@@ -75,6 +77,8 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
   const isOnDevice = draft.type === 'apple-intelligence';
   const isOpenAI = draft.type === 'openai-compatible';
   const isLLM = isOpenAI || isOnDevice;
+  const upstream = getRuntimeConfig()?.translatorBaseUrl;
+  const canRelay = isOpenAI && upstream && normalizeTranslatorUrl(draft.baseUrl) === upstream;
   const canSave =
     !!draft.name.trim() &&
     (isOnDevice || (isOpenAI ? !!draft.baseUrl?.trim() && !!draft.model?.trim() : !!draft.apiKey));
@@ -87,7 +91,12 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
   const handleFetchModels = async () => {
     setFetchingModels(true);
     try {
-      const list = await fetchOpenRouterModels(draft.baseUrl ?? '', draft.apiKey ?? '');
+      const list = await fetchOpenRouterModels(
+        draft.baseUrl ?? '',
+        draft.apiKey ?? '',
+        undefined,
+        getTranslatorFetch(draft),
+      );
       setModels(list.map((m) => m.id));
     } catch (err) {
       setResult({ ok: false, text: err instanceof Error ? err.message : String(err) });
@@ -115,7 +124,10 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
     const cleaned: Draft = {
       ...draft,
       name: draft.name.trim(),
-      baseUrl: isOpenAI ? draft.baseUrl?.trim() : undefined,
+      baseUrl: isOpenAI
+        ? (normalizeTranslatorUrl(draft.baseUrl) ?? draft.baseUrl?.trim())
+        : undefined,
+      viaReadest: canRelay && draft.viaReadest ? true : undefined,
       apiKey: isOnDevice ? undefined : draft.apiKey,
       model: isOpenAI ? draft.model?.trim() : undefined,
       temperature: isLLM ? draft.temperature : undefined,
@@ -142,9 +154,13 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
       <SubPageHeader
         parentLabel={_('Custom Translators')}
         currentLabel={translator ? translator.name : _('Add Translator')}
-        description={_(
-          'Use your own API key with an OpenAI-compatible service or DeepL. Requests go directly from this device to the service.',
-        )}
+        description={
+          canRelay
+            ? undefined
+            : _(
+                'Use your own API key with an OpenAI-compatible service or DeepL. Requests go directly from this device to the service.',
+              )
+        }
         onBack={onBack}
       />
 
@@ -188,16 +204,25 @@ const CustomTranslatorEditor: React.FC<CustomTranslatorEditorProps> = ({
               dir='ltr'
               className={`${inputClass} rtl:text-right`}
               value={draft.baseUrl ?? ''}
-              onChange={(e) => update({ baseUrl: e.target.value })}
+              onChange={(e) => update({ baseUrl: e.target.value, viaReadest: undefined })}
               list='custom-translator-base-urls'
               placeholder={BASE_URL_PRESETS[0]}
             />
             <datalist id='custom-translator-base-urls'>
+              {upstream && <option value={upstream} />}
               {BASE_URL_PRESETS.map((url) => (
                 <option key={url} value={url} />
               ))}
             </datalist>
           </Field>
+        )}
+        {canRelay && (
+          <SettingsSwitchRow
+            label={`Readest → ${new URL(upstream).hostname} (${_('Login Required')})`}
+            description={`${_('API Key')} + ${_('Text')} → ${window.location.host} → ${new URL(upstream).host}`}
+            checked={!!draft.viaReadest}
+            onChange={() => update({ viaReadest: !draft.viaReadest || undefined })}
+          />
         )}
         {!isOnDevice && (
           <Field id='ct-api-key' label={_('API Key')}>

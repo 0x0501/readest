@@ -156,8 +156,11 @@ describe('GET /api/sync?type=stats', () => {
   // updated_at server-side, deletes included — so a delete is always newer than
   // any peer's cursor and the plain range predicate already returns it.
   it('returns a delete, which is why the deleted_at clause is not needed', async () => {
-    await db.insert(schema.statPages).values(page('bk', 1));
-    const cursor = Date.now();
+    const [original] = await db
+      .insert(schema.statPages)
+      .values(page('bk', 1))
+      .returning({ updatedAt: schema.statPages.updatedAt });
+    const cursor = Date.parse(original!.updatedAt);
     await db
       .update(schema.statPages)
       .set({ deletedAt: new Date().toISOString(), updatedAt: sql`now()` })

@@ -21,6 +21,7 @@ const translator: CustomTranslator = {
   model: 'gpt-x',
   temperature: 0.3,
   thinking: 'off',
+  viaReadest: true,
   disabled: true,
   addedAt: 1700000000000,
   updatedAt: 1700000000001,
@@ -74,6 +75,7 @@ describe('customTranslatorAdapter', () => {
   // The server merges fields per key, so a key left out of the push keeps its old value.
   test.each([
     'thinking',
+    'viaReadest',
     'disabled',
     'temperature',
   ] as const)('clearing %s reaches other devices', (key) => {

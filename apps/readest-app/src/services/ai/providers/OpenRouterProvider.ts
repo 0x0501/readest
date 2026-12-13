@@ -123,10 +123,10 @@ export async function fetchOpenRouterModels(
   baseUrl: string,
   apiKey: string,
   signal?: AbortSignal,
+  httpFetch = getAIFetch(),
 ): Promise<OpenRouterModelInfo[]> {
   const trimmed = (baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
   const url = `${trimmed}/models`;
-  const httpFetch = getAIFetch();
   const response = await httpFetch(url, {
     method: 'GET',
     headers: { Authorization: `Bearer ${apiKey}` },

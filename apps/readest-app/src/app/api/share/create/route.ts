@@ -4,6 +4,7 @@ import { validateUserAndToken } from '@/libs/auth/verify';
 import { schema, withDb } from '@/libs/db';
 import { generateShareToken } from '@/libs/shareServer';
 import { objectExists } from '@/utils/object';
+import { isBookDataFileKey } from '@/utils/bookDataKey';
 import {
   SHARE_BASE_URL,
   SHARE_CFI_MAX_LENGTH,
@@ -145,7 +146,9 @@ export async function POST(request: Request) {
 
     // Pick the book file (not the cover) by extension. Covers are PNG/JPG;
     // book files are EPUB/PDF/MOBI/etc. The widest filter is "is not an image".
-    const bookFile = bookFiles.find((f) => !/\.(png|jpe?g|webp|gif)$/i.test(f.fileKey));
+    const bookFile = bookFiles.find(
+      (f) => !/\.(png|jpe?g|webp|gif)$/i.test(f.fileKey) && !isBookDataFileKey(f.fileKey),
+    );
     if (!bookFile) {
       return NextResponse.json(
         { error: 'Book file row not found', code: 'book_not_uploaded' },

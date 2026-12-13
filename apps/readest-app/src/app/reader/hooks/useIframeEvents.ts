@@ -3,6 +3,7 @@ import { useReaderStore } from '@/store/readerStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { eventDispatcher } from '@/utils/event';
 import { MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL } from '@/services/constants';
+import type { FoliateView } from '@/types/view';
 import { createWheelGestureDetector } from '@/app/reader/utils/wheelGesture';
 import {
   beginLayeredTurnTouch,
@@ -20,11 +21,25 @@ import {
 } from './useTouchInterceptor';
 import { hasVerticalPanning } from './usePagination';
 
+const WHEEL_PINCH_SETTLE_MS = 120;
+// WKWebView sends a trackpad pinch as ctrl+wheel with deltaY = -100 times the
+// gesture's magnification, so exp(-deltaY / 100) scales the page with the
+// fingers, as Preview does (#8359). A Ctrl+wheel mouse notch (40-120) is
+// capped to one 10% step.
+const WHEEL_PINCH_MAX_DELTA = 10;
+
 export const useMouseEvent = (
   bookKey: string,
   handlePageFlip: (msg: MessageEvent | React.MouseEvent<HTMLDivElement, MouseEvent>) => void,
 ) => {
-  const { hoveredBookKey } = useReaderStore();
+  const { hoveredBookKey, getView, getViewSettings } = useReaderStore();
+  const getBookData = useBookDataStore((state) => state.getBookData);
+  const wheelPinch = useRef<{
+    renderer: FoliateView['renderer'];
+    startZoom: number;
+    zoomLevel: number;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
   // Keep the latest handlePageFlip in a ref so the wheel-driven flip path
   // always invokes the most recent closure, independent of when listeners
   // were registered.
@@ -40,6 +55,46 @@ export const useMouseEvent = (
   if (!wheelDetectorRef.current) {
     wheelDetectorRef.current = createWheelGestureDetector();
   }
+  const finishWheelPinch = (commit: boolean) => {
+    const gesture = wheelPinch.current;
+    if (!gesture) return;
+    wheelPinch.current = null;
+    clearTimeout(gesture.timer);
+    const zoomLevel = Math.round(gesture.zoomLevel);
+    const changed =
+      commit &&
+      zoomLevel !== Math.round(gesture.startZoom) &&
+      getView(bookKey)?.renderer === gesture.renderer &&
+      getViewSettings(bookKey)?.zoomLevel === gesture.startZoom;
+    gesture.renderer.pinchEnd?.(changed);
+    if (changed) {
+      eventDispatcher.dispatch('pinch-zoom', { bookKey, zoomLevel });
+    }
+  };
+  const previewWheelPinch = (deltaY: number) => {
+    if (getBookData(bookKey)?.book?.format !== 'PDF') return false;
+    const renderer = getView(bookKey)?.renderer;
+    const startZoom = getViewSettings(bookKey)?.zoomLevel;
+    if (!renderer?.pinchZoom || !renderer.pinchEnd || !startZoom) return false;
+
+    const current = wheelPinch.current;
+    if (current && (current.renderer !== renderer || current.startZoom !== startZoom)) {
+      finishWheelPinch(false);
+    }
+    const previous = wheelPinch.current;
+    const delta = Math.max(-WHEEL_PINCH_MAX_DELTA, Math.min(WHEEL_PINCH_MAX_DELTA, deltaY));
+    const zoomLevel = Math.max(
+      MIN_ZOOM_LEVEL,
+      Math.min(MAX_ZOOM_LEVEL, (previous?.zoomLevel ?? startZoom) * Math.exp(-delta / 100)),
+    );
+    if (!previous && zoomLevel === startZoom) return true;
+    if (previous) clearTimeout(previous.timer);
+    renderer.pinchZoom(zoomLevel / startZoom);
+    const timer = setTimeout(() => finishWheelPinch(true), WHEEL_PINCH_SETTLE_MS);
+    wheelPinch.current = { renderer, startZoom, zoomLevel, timer };
+    return true;
+  };
+
   const handleMouseEvent = (msg: MessageEvent | React.MouseEvent<HTMLDivElement, MouseEvent>) => {
     if (msg instanceof MessageEvent) {
       if (msg.data && msg.data.bookKey === bookKey) {
@@ -48,10 +103,12 @@ export const useMouseEvent = (
             // Pinch/ctrl-wheel zoom is not a page-turn gesture — drop any
             // travel accumulated so far so it can't bleed into a later flip.
             wheelDetectorRef.current!.reset();
-            if (msg.data.deltaY > 0) {
-              eventDispatcher.dispatch('zoom-out', { factor: Math.abs(msg.data.deltaY) / 100 });
-            } else if (msg.data.deltaY < 0) {
-              eventDispatcher.dispatch('zoom-in', { factor: Math.abs(msg.data.deltaY) / 100 });
+            const deltaY = msg.data.deltaY;
+            if (!deltaY || previewWheelPinch(deltaY)) return;
+            if (deltaY > 0) {
+              eventDispatcher.dispatch('zoom-out', { bookKey, factor: Math.abs(deltaY) / 100 });
+            } else {
+              eventDispatcher.dispatch('zoom-in', { bookKey, factor: Math.abs(deltaY) / 100 });
             }
           } else if (msg.data.nativeScrollY) {
             // The page scrolls within itself (fit-width or zoomed PDF): this
@@ -89,6 +146,11 @@ export const useMouseEvent = (
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookKey, hoveredBookKey]);
+
+  useEffect(() => {
+    return () => finishWheelPinch(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookKey]);
 
   return {
     onClick: handlePageFlip,
@@ -150,7 +212,7 @@ const PINCH_ACTIVATION_THRESHOLD = 24;
 const TWO_FINGER_PAN_THRESHOLD = 12;
 
 export const useTouchEvent = (bookKey: string) => {
-  const { getBookData } = useBookDataStore();
+  const getBookData = useBookDataStore((s) => s.getBookData);
   const { hoveredBookKey, setHoveredBookKey, getViewSettings, getView } = useReaderStore();
 
   const touchStartRef = useRef<IframeTouch | null>(null);
@@ -271,6 +333,28 @@ export const useTouchEvent = (bookKey: string) => {
     return true;
   };
 
+  const startFixedLayoutPinch = (
+    e: IframeTouchEvent | React.TouchEvent<HTMLDivElement>,
+    t0: IframeTouch,
+    t1: IframeTouch,
+  ) => {
+    if (!getBookData(bookKey)?.isFixedLayout) return false;
+    cancelLayeredTurnTouch(bookKey);
+    // The pinch branch owns the gesture from here. A captured curl the
+    // first finger already claimed would otherwise sit frozen over the
+    // page until the next touchstart (readest#6239).
+    cancelClaimedSingleTouch(e, t0);
+    pinchPendingRef.current = true;
+    isPinchingRef.current = false;
+    initialTouch0Ref.current = t0;
+    initialTouch1Ref.current = t1;
+    initialPinchDistRef.current = getTouchDistance(t0, t1);
+    initialZoomRef.current = getViewSettings(bookKey)?.zoomLevel ?? 100;
+    lastPinchRatioRef.current = 1;
+    clearSingleTouchState();
+    return true;
+  };
+
   const onTouchStart = (e: IframeTouchEvent | React.TouchEvent<HTMLDivElement>) => {
     layeredTurnOwnedRef.current = false;
     layeredTurnCandidateRef.current = false;
@@ -285,24 +369,7 @@ export const useTouchEvent = (bookKey: string) => {
     // a raw move that arrived while the start message was still queued.
     if ('preventDefault' in e) beginLayeredTurnTouch(bookKey);
     if (t0 && t1) {
-      const bookData = getBookData(bookKey);
-      if (bookData?.isFixedLayout) {
-        cancelLayeredTurnTouch(bookKey);
-        // The pinch branch owns the gesture from here. A captured curl the
-        // first finger already claimed would otherwise sit frozen over the
-        // page until the next touchstart (readest#6239).
-        cancelClaimedSingleTouch(e, t0);
-        pinchPendingRef.current = true;
-        isPinchingRef.current = false;
-        initialTouch0Ref.current = t0;
-        initialTouch1Ref.current = t1;
-        initialPinchDistRef.current = getTouchDistance(t0, t1);
-        initialZoomRef.current = getViewSettings(bookKey)?.zoomLevel ?? 100;
-        lastPinchRatioRef.current = 1;
-        clearSingleTouchState();
-        return;
-      }
-      latchReflowableMultiTouch(e, t0, t1);
+      if (!startFixedLayoutPinch(e, t0, t1)) latchReflowableMultiTouch(e, t0, t1);
       return;
     }
     if (!t0) {
@@ -371,6 +438,10 @@ export const useTouchEvent = (bookKey: string) => {
       }
       return;
     }
+    // Each page of a spread is its own iframe, and the browser sends a touch
+    // sequence only to its first finger's frame: a second finger on the other
+    // page gets no touchstart and first shows up here.
+    if (t0 && t1 && touchStartRef.current && startFixedLayoutPinch(e, t0, t1)) return;
     if (!touchStartRef.current) return;
     const touch = t0;
     if (touch) {
@@ -447,10 +518,10 @@ export const useTouchEvent = (bookKey: string) => {
       // stayed pending (jitter) or resolved to a scroll leaves zoom untouched.
       const renderer = getView(bookKey)?.renderer;
       if (wasPinching && renderer && initialPinchDistRef.current > 0) {
-        renderer.pinchEnd?.();
         const newZoom = Math.round(initialZoomRef.current * lastPinchRatioRef.current);
         const clampedZoom = Math.max(MIN_ZOOM_LEVEL, Math.min(MAX_ZOOM_LEVEL, newZoom));
-        eventDispatcher.dispatch('pinch-zoom', { zoomLevel: clampedZoom });
+        renderer.pinchEnd?.(clampedZoom !== initialZoomRef.current);
+        eventDispatcher.dispatch('pinch-zoom', { bookKey, zoomLevel: clampedZoom });
       }
       touchStartRef.current = null;
       touchEndRef.current = null;
@@ -577,7 +648,7 @@ export const useTouchEvent = (bookKey: string) => {
       return;
     }
     if (isPinchingRef.current || pinchPendingRef.current) {
-      getView(bookKey)?.renderer.pinchEnd?.();
+      getView(bookKey)?.renderer.pinchEnd?.(false);
       isPinchingRef.current = false;
       pinchPendingRef.current = false;
       initialTouch0Ref.current = null;

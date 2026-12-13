@@ -50,7 +50,7 @@ export default function ForgotPasswordPage() {
         onClick={() => router.back()}
         className='btn btn-ghost absolute left-6 top-6 h-8 min-h-8 w-8 p-0'
       >
-        <IoArrowBack className='text-base-content' />
+        <IoArrowBack className='text-base-content rtl:-scale-x-100' />
       </button>
 
       <div className='w-full max-w-sm px-8'>

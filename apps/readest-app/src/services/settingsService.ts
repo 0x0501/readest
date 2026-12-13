@@ -29,12 +29,15 @@ import {
 import { DEFAULT_AI_SETTINGS } from './ai/constants';
 import { getTargetLang, isCJKEnv } from '@/utils/misc';
 import { safeLoadJSON, safeSaveJSON } from './persistence';
+import { ensureDeviceIdentity } from './deviceIdentity';
 
 export interface Context {
   fs: FileSystem;
   isMobile: boolean;
+  isDesktopApp?: boolean;
   isEink: boolean;
   isAppDataSandbox: boolean;
+  isIOSApp?: boolean;
 }
 
 export function getDefaultViewSettings(ctx: Context): ViewSettings {
@@ -49,6 +52,7 @@ export function getDefaultViewSettings(ctx: Context): ViewSettings {
     ...DEFAULT_ANNOTATOR_CONFIG,
     ...DEFAULT_WORD_LENS_CONFIG,
     ...DEFAULT_VIEW_SETTINGS_CONFIG,
+    spreadMode: ctx.isDesktopApp ? 'auto' : 'none',
     ...(ctx.isMobile ? DEFAULT_MOBILE_VIEW_SETTINGS : {}),
     ...(ctx.isEink ? DEFAULT_EINK_VIEW_SETTINGS : {}),
     ...(isCJKEnv() ? DEFAULT_CJK_VIEW_SETTINGS : {}),
@@ -133,12 +137,21 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     globalViewSettings: getDefaultViewSettings(ctx),
   } as SystemSettings;
 
-  let settings = await safeLoadJSON<SystemSettings>(
-    ctx.fs,
-    SETTINGS_FILENAME,
-    'Settings',
-    defaultSettings,
-  );
+  // Read back this window's own saves, including any started during the read:
+  // a window re-reads settings.json when another window saves (#8532), and
+  // must not drop its own change from memory.
+  let settings: SystemSettings;
+  let saves: number;
+  do {
+    saves = saveCount;
+    await settingsWrites.catch(() => {});
+    settings = await safeLoadJSON<SystemSettings>(
+      ctx.fs,
+      SETTINGS_FILENAME,
+      'Settings',
+      defaultSettings,
+    );
+  } while (saves !== saveCount);
 
   const version = settings.version ?? 0;
   if (ctx.isAppDataSandbox || version < SYSTEM_SETTINGS_VERSION) {
@@ -164,7 +177,8 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     ...settings.aiSettings,
   };
 
-  settings.localBooksDir = await ctx.fs.getPrefix('Books');
+  // No await from the re-read to the return, so no save can start unseen.
+  settings.localBooksDir = defaultSettings.localBooksDir;
 
   // Coerce stale `'wikipedia'` quick-action to `'dictionary'`. The Wikipedia
   // annotation tool was removed; Wikipedia is now reachable as a tab inside
@@ -202,6 +216,11 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
     await saveSettings(ctx.fs, settings);
   }
 
+  // iOS device-to-device migration copies settings.json, sync IDs included (#7558).
+  if (ctx.isIOSApp && (await ensureDeviceIdentity(settings))) {
+    await saveSettings(ctx.fs, settings);
+  }
+
   if (migrateBookshelfSettings(settings)) {
     await saveSettings(ctx.fs, settings);
   }
@@ -218,20 +237,27 @@ let settingsWrites: Promise<void> = Promise.resolve();
  * link that resolves after a write carrying their data or newer, and reject with
  * it when it fails — the stamp is only dropped once the write succeeds, so the
  * next link retries instead of reporting a silent success.
+ *
+ * The stamp is dropped only when no save arrived during the write: callers such
+ * as saveSysSettings change the store's object in place and save it again, so
+ * the same object can carry changes the in-flight write never serialized.
  */
 let pendingSettings: SystemSettings | null = null;
+let saveCount = 0;
 export async function saveSettings(fs: FileSystem, settings: SystemSettings): Promise<void> {
   pendingSettings = settings;
+  saveCount++;
   const write = async () => {
     const next = pendingSettings;
     if (!next) return;
+    const writing = saveCount;
     const disk = await safeLoadJSON<Partial<SystemSettings>>(fs, SETTINGS_FILENAME, 'Settings', {});
     const merged =
       next.bookshelves || disk.bookshelves
         ? { ...next, bookshelves: mergeBookshelfStates(disk.bookshelves, next.bookshelves) }
         : next;
     await safeSaveJSON(fs, SETTINGS_FILENAME, 'Settings', merged);
-    if (pendingSettings === next) pendingSettings = null;
+    if (saveCount === writing) pendingSettings = null;
   };
   settingsWrites = settingsWrites.catch(() => {}).then(write);
   await settingsWrites;

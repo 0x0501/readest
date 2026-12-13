@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 /**
  * AboutWindow — the version label doubles as a copy-to-clipboard control.
  *
@@ -59,7 +60,14 @@ vi.mock('@/components/Link', () => ({
   default: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }));
 vi.mock('@/components/Dialog', () => ({
-  default: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  default: ({ children, onClose }: { children: ReactNode; onClose: () => void }) => (
+    <div>
+      <button type='button' onClick={onClose}>
+        Close dialog
+      </button>
+      {children}
+    </div>
+  ),
 }));
 
 import { AboutWindow, setAboutDialogVisible } from '@/components/AboutWindow';

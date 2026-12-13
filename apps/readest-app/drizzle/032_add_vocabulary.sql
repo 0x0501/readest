@@ -1,0 +1,1 @@
+../../../docker/volumes/db/migrations/032_add_vocabulary.sql

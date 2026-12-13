@@ -550,6 +550,21 @@ describe('getColorStyles branches (via getStyles)', () => {
     expect(css).toContain('border-color: #000 !important');
   });
 
+  // #7415: the resolved table colors are asserted in
+  // override-color-tables.browser.test.ts; this only pins the rule's gating.
+  const tableRule = (css: string) =>
+    css.match(/table, colgroup, col, thead, tbody, tfoot, tr, th, td, caption \{([^}]*)\}/)?.[1] ??
+    '';
+
+  it('overrides table backgrounds only when overrideColor is on (#7415)', () => {
+    const theme = makeThemeCode({ bg: '#fff', fg: '#000' });
+    const on = tableRule(getStyles(makeViewSettings({ overrideColor: true }), theme));
+    expect(on).toContain('background-color: #fff !important');
+    expect(on).toContain('background-image: none !important');
+    const off = tableRule(getStyles(makeViewSettings({ overrideColor: false }), theme));
+    expect(off).not.toContain('!important');
+  });
+
   it('does not force color overrides when overrideColor is false', () => {
     const vs = makeViewSettings({ overrideColor: false });
     const theme = makeThemeCode({ bg: '#fff', fg: '#000' });
@@ -850,10 +865,19 @@ describe('getColorStyles branches (via getStyles)', () => {
     expect(css).toMatch(/svg,\s*img\s*\{[^}]*background-color:\s*transparent\s*!important/);
   });
 
-  it('applies screen blend mode for inline images in dark mode', () => {
+  it('draws inline images as ink in the text color in dark mode (#7981)', () => {
     const vs = makeViewSettings();
     const theme = makeThemeCode({ isDarkMode: true, bg: '#1a1a1a', fg: '#e0e0e0' });
     const css = getStyles(vs, theme);
+    expect(css).toContain('filter: url(#readest-dark-monochrome-e0e0e0);');
+    expect(css).toContain('mix-blend-mode: normal');
+  });
+
+  it('keeps screen blending for inline images when inverting images in dark mode', () => {
+    const vs = makeViewSettings({ invertImgColorInDark: true });
+    const theme = makeThemeCode({ isDarkMode: true, bg: '#1a1a1a', fg: '#e0e0e0' });
+    const css = getStyles(vs, theme);
+    expect(css).not.toContain('readest-dark-monochrome');
     expect(css).toContain('mix-blend-mode: screen');
   });
 
@@ -955,7 +979,14 @@ describe('translated text style (via getStyles)', () => {
 // ---------------------------------------------------------------------------
 describe('getRubyStyles branches (via getStyles)', () => {
   const theme = makeThemeCode();
+  const rubyBlock = (css: string) => css.match(/ruby\.wl-gloss\s*\{([^}]*)\}/)?.[1] ?? '';
   const rtBlock = (css: string) => css.match(/ruby\.wl-gloss\s*>\s*rt\s*\{([^}]*)\}/)?.[1] ?? '';
+
+  it('keeps glossed words unbroken and centered under their hint (#7880)', () => {
+    const block = rubyBlock(getStyles(makeViewSettings(), theme));
+    expect(block).toMatch(/white-space:\s*nowrap/);
+    expect(block).toMatch(/ruby-align:\s*center/);
+  });
 
   it('defaults the gloss to 0.5em and muted (opacity 0.7, no color override)', () => {
     const block = rtBlock(getStyles(makeViewSettings(), theme));
@@ -1111,6 +1142,38 @@ describe('instant-highlight selection suppression stays out of getStyles', () =>
 });
 
 describe('link touch hold (#6242)', () => {
+  it('keeps linked images hit-testable while text links stay suppressed', () => {
+    const iframe = document.createElement('iframe');
+    document.body.append(iframe);
+    try {
+      const doc = iframe.contentDocument!;
+      const style = doc.createElement('style');
+      style.textContent = getStyles(makeViewSettings(), makeThemeCode());
+      doc.head.append(style);
+      doc.body.innerHTML = `
+        <a href="#figure"><img id="figure" src="figure.png"></a>
+        <a href="#svg"><svg><image id="svg" href="figure.png"/></svg></a>
+        <a href="#note" id="text">note</a>
+        <a href="#glyph"><img id="glyph" zy-enlarge-src="none" style="pointer-events:none"></a>
+        <a href="#svg-glyph"><svg zy-enlarge-src="none"><image id="svg-glyph" href="figure.png"/></svg></a>
+      `;
+      doc.documentElement.classList.add(LINK_TOUCH_HOLD_CLASS);
+      const pointerEvents = (id: string) =>
+        doc.defaultView!.getComputedStyle(doc.getElementById(id)!).pointerEvents;
+      expect(pointerEvents('figure'), 'linked HTML image receives the hold').toBe('auto');
+      expect(pointerEvents('svg'), 'linked SVG image receives the hold').toBe('auto');
+      expect(pointerEvents('text'), 'text links stay out of hit testing').toBe('none');
+      expect(pointerEvents('glyph'), 'non-enlargeable glyph stays out of hit testing').toBe('none');
+      expect(pointerEvents('svg-glyph'), 'non-enlargeable SVG stays out of hit testing').toBe(
+        'none',
+      );
+      doc.documentElement.classList.remove(LINK_TOUCH_HOLD_CLASS);
+      expect(pointerEvents('text'), 'text link is clickable after release').toBe('auto');
+    } finally {
+      iframe.remove();
+    }
+  });
+
   it('takes links out of hit testing while a touch is held', () => {
     // Chromium's touch adjustment snaps a long press onto a link within reach
     // of the finger, and a long press on a link never starts a text selection.

@@ -1,9 +1,10 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { validateUserAndToken } from '@/libs/auth/verify';
 import { schema, withDb } from '@/libs/db';
 import { corsAllMethods, runMiddleware } from '@/utils/cors';
 import { deleteObject } from '@/utils/object';
+import { parseBookFileKey } from '@/utils/bookFileKey';
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   await runMiddleware(req, res, corsAllMethods);
@@ -27,18 +28,36 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
       // Scoped by user_id, so someone else's file_key reads as 404 rather than
       // 403 — the caller learns nothing about what other users hold (ADR-005).
-      const [fileRecord] = await db
-        .select({ id: schema.files.id })
+      let [fileRecord] = await db
+        .select({ id: schema.files.id, fileKey: schema.files.fileKey })
         .from(schema.files)
         .where(and(eq(schema.files.userId, user.id), eq(schema.files.fileKey, fileKey)))
         .limit(1);
+
+      // Same fallback as the download API: a book file uploaded under another
+      // name (the calibre plugin and koplugin use `{hash}.{ext}`) is found by its
+      // book hash and extension.
+      const bookFile = !fileRecord && parseBookFileKey(fileKey);
+      if (bookFile) {
+        const candidates = await db
+          .select({ id: schema.files.id, fileKey: schema.files.fileKey })
+          .from(schema.files)
+          .where(
+            and(
+              eq(schema.files.userId, user.id),
+              eq(schema.files.bookHash, bookFile.bookHash),
+              isNull(schema.files.deletedAt),
+            ),
+          );
+        fileRecord = candidates.find((f) => f.fileKey.endsWith(`.${bookFile.fileExtension}`));
+      }
 
       if (!fileRecord) {
         return res.status(404).json({ error: 'File not found' });
       }
 
       try {
-        await deleteObject(fileKey);
+        await deleteObject(fileRecord.fileKey);
       } catch (error) {
         console.error('Error deleting file from storage:', error);
         return res.status(500).json({ error: 'Could not delete file from storage' });

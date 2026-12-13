@@ -1,11 +1,13 @@
 import clsx from 'clsx';
-import React, { useCallback, useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useSettingsStore } from '@/store/settingsStore';
-import { useBookDataStore } from '@/store/bookDataStore';
+import { useBookDataStore, useBookData, useBookConfig } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSidebarStore } from '@/store/sidebarStore';
-import { useNotebookStore } from '@/store/notebookStore';
+import { NotebookTab, useNotebookStore } from '@/store/notebookStore';
+import { dismissXRayError } from '@/services/xray/xrayService';
 import { useAIChatStore } from '@/store/aiChatStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useThemeStore } from '@/store/themeStore';
@@ -15,6 +17,7 @@ import { usePanelResize } from '@/hooks/usePanelResize';
 import { eventDispatcher } from '@/utils/event';
 import { BookNote } from '@/types/book';
 import { getBookDirFromLanguage } from '@/utils/book';
+import { getDirFromUILanguage } from '@/utils/rtl';
 import { getPanelHorizontalInsetStyle, getPanelTopInset } from '@/utils/insets';
 import { nextBooknoteStamp } from '@/utils/booknoteStamp';
 import { Overlay } from '@/components/Overlay';
@@ -25,9 +28,12 @@ import {
   useNotebookDocumentCoordinator,
 } from '../../hooks/useNotebookDocumentCoordinator';
 import AIAssistant from './AIAssistant';
+import DictionaryView from './DictionaryView';
 import NotebookHeader from './Header';
 import NotebookEditor from './NotebookEditor';
 import NotebookTabNavigation from './NotebookTabNavigation';
+
+const XRayView = dynamic(() => import('./XRayView'), { ssr: false });
 
 const MIN_NOTEBOOK_WIDTH = 0.15;
 const MAX_NOTEBOOK_WIDTH = 0.45;
@@ -52,14 +58,20 @@ const Notebook: React.FC = () => {
     toggleNotebookPin,
     setNotebookActiveTab,
   } = useNotebookStore();
-  const { getBookData, getConfig, setConfig, updateBooknotes, saveConfig } = useBookDataStore();
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const setConfig = useBookDataStore((s) => s.setConfig);
+  const updateBooknotes = useBookDataStore((s) => s.updateBooknotes);
+  const saveConfig = useBookDataStore((s) => s.saveConfig);
+  const bookData = useBookData(sideBarBookKey);
+  const hasBookDoc = Boolean(bookData?.bookDoc);
   const { getViewSettings } = useReaderStore();
   const { activeConversationId } = useAIChatStore();
 
   useNotebookDocumentCoordinator(sideBarBookKey);
 
-  const isMobile =
-    appService?.isMobile === true || window.innerWidth < 640 || window.innerHeight < 640;
+  // As the sidebar decides it: a sheet on a phone-width window, and on a
+  // tablet a panel that can pin beside the page (#7730).
+  const isMobile = window.innerWidth < 640;
   const [isFullHeightInMobile, setIsFullHeightInMobile] = useState(isMobile);
 
   const hideNotebook = useCallback(() => {
@@ -83,9 +95,18 @@ const Notebook: React.FC = () => {
 
   useShortcuts({ onEscape: handleHideNotebookShortcut }, [handleHideNotebookShortcut]);
 
+  const isEink =
+    (sideBarBookKey ? getViewSettings(sideBarBookKey)?.isEink : undefined) ??
+    settings.globalViewSettings?.isEink;
+
+  useEffect(() => {
+    if (isNotebookVisible) updateAppTheme(isEink ? 'base-100' : 'base-200');
+  }, [isNotebookVisible, isEink, updateAppTheme]);
+
+  // Only a visibility change resets the color: an e-ink change while hidden
+  // must not repaint over an open sidebar.
   useEffect(() => {
     if (isNotebookVisible) {
-      updateAppTheme('base-200');
       overlayRef.current = document.querySelector('.overlay') as HTMLDivElement | null;
     } else {
       updateAppTheme('base-100');
@@ -95,14 +116,36 @@ const Notebook: React.FC = () => {
 
   useEffect(() => {
     setNotebookWidth(settings.globalReadSettings.notebookWidth);
-    setNotebookPin(settings.globalReadSettings.isNotebookPinned);
-    setNotebookVisible(settings.globalReadSettings.isNotebookPinned);
+    // As the sidebar does, a phone opens the book without the pinned panel over it.
+    const pinned = !isMobile && settings.globalReadSettings.isNotebookPinned;
+    setNotebookPin(pinned);
+    setNotebookVisible(pinned);
     if (settings.globalReadSettings.notebookActiveTab) {
       setNotebookActiveTab(settings.globalReadSettings.notebookActiveTab);
     }
     // The settings store only hydrates the Notebook store when this panel mounts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // By book hash, as errors are kept: a reopened book, or the same book in
+  // another pane, has a new key but the same X-Ray.
+  const viewedXRayBookRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const isXRayVisible = isNotebookVisible && notebookActiveTab === 'xray' && hasBookDoc;
+    const book = isXRayVisible && sideBarBookKey ? sideBarBookKey.split('-')[0]! : null;
+    const prevBook = viewedXRayBookRef.current;
+    if (prevBook && prevBook !== book) dismissXRayError(prevBook);
+    viewedXRayBookRef.current = book;
+  }, [hasBookDoc, isNotebookVisible, notebookActiveTab, sideBarBookKey]);
+
+  // Leaving the reader leaves the X-Ray tab too.
+  useEffect(
+    () => () => {
+      if (viewedXRayBookRef.current) dismissXRayError(viewedXRayBookRef.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     const onNavigate = () => {
@@ -119,6 +162,8 @@ const Notebook: React.FC = () => {
 
   const handleTogglePin = () => {
     toggleNotebookPin();
+    // As the sidebar does: an unpinned Notebook would float over the page.
+    if (isNotebookPinned) hideNotebook();
     const globalReadSettings = settings.globalReadSettings;
     saveSysSettings(envConfig, 'globalReadSettings', {
       ...globalReadSettings,
@@ -126,7 +171,7 @@ const Notebook: React.FC = () => {
     });
   };
 
-  const handleTabChange = (tab: 'notes' | 'ai') => {
+  const handleTabChange = (tab: NotebookTab) => {
     setNotebookActiveTab(tab);
     saveSysSettings(envConfig, 'globalReadSettings', {
       ...settings.globalReadSettings,
@@ -173,14 +218,18 @@ const Notebook: React.FC = () => {
       onResize: handleNotebookResize,
     });
 
+  const bookConfig = useBookConfig(sideBarBookKey);
   if (!sideBarBookKey) return null;
-  const bookData = getBookData(sideBarBookKey);
-  const excerptNotes = (getConfig(sideBarBookKey)?.booknotes ?? [])
+  const excerptNotes = (bookConfig?.booknotes ?? [])
     .filter((note) => note.type === 'excerpt' && note.text && !note.deletedAt)
     .sort((a, b) => a.createdAt - b.createdAt);
   const viewSettings = getViewSettings(sideBarBookKey);
   if (!bookData?.bookDoc) return null;
   const languageDir = getBookDirFromLanguage(bookData.bookDoc.metadata.language);
+  const panelDir = viewSettings?.rtl && languageDir === 'rtl' ? 'rtl' : 'ltr';
+  // The panel takes the book's `dir`, but its screen edge follows the UI: the
+  // right, or the left in an RTL UI.
+  const uiRtl = getDirFromUILanguage() === 'rtl';
 
   return isNotebookVisible ? (
     <>
@@ -193,16 +242,21 @@ const Notebook: React.FC = () => {
       <div
         ref={notebookRef}
         className={clsx(
-          'notebook-container right-0 flex min-w-60 select-none flex-col',
+          'notebook-container flex min-w-60 select-none flex-col',
+          uiRtl ? 'left-0' : 'right-0',
           'full-height font-sans text-base font-normal transition-[padding-top] duration-300 sm:text-sm',
           viewSettings?.isEink ? 'bg-base-100' : 'bg-base-200',
-          appService?.hasRoundedWindow && 'rounded-window-top-right rounded-window-bottom-right',
+          appService?.hasRoundedWindow &&
+            (uiRtl
+              ? 'rounded-window-top-left rounded-window-bottom-left'
+              : 'rounded-window-top-right rounded-window-bottom-right'),
           isNotebookPinned ? 'z-20' : 'z-[45] shadow-2xl',
-          !isNotebookPinned && viewSettings?.isEink && 'border-base-content border-s',
+          // Physical edge: the rule faces the page whatever the book's `dir`.
+          viewSettings?.isEink && clsx('border-base-content', uiRtl ? 'border-r' : 'border-l'),
         )}
         role='group'
         aria-label={_('Notebook')}
-        dir={viewSettings?.rtl && languageDir === 'rtl' ? 'rtl' : 'ltr'}
+        dir={panelDir}
         style={{
           width: isMobile ? '100%' : notebookWidth,
           maxWidth: isMobile ? '100%' : `${MAX_NOTEBOOK_WIDTH * 100}%`,
@@ -215,8 +269,13 @@ const Notebook: React.FC = () => {
             safeAreaInsets,
           })}px`,
           // iPhone Duo's status-bar strip reports as a large left/right inset
-          // (#6307). A side panel is only padded on its screen edge (right).
-          ...getPanelHorizontalInsetStyle(safeAreaInsets, isIPhoneDuo, isMobile, 'right'),
+          // (#6307). A side panel is only padded on its screen edge.
+          ...getPanelHorizontalInsetStyle(
+            safeAreaInsets,
+            isIPhoneDuo,
+            isMobile,
+            uiRtl ? 'left' : 'right',
+          ),
         }}
       >
         <style jsx>{`
@@ -229,7 +288,8 @@ const Notebook: React.FC = () => {
         `}</style>
         <div
           className={clsx(
-            'drag-bar absolute -left-2 top-0 h-full w-0.5 cursor-col-resize bg-transparent p-2',
+            'drag-bar absolute top-0 h-full w-0.5 cursor-col-resize bg-transparent p-2',
+            uiRtl ? '-right-2' : '-left-2',
             isMobile && 'hidden',
           )}
           role='slider'
@@ -257,6 +317,8 @@ const Notebook: React.FC = () => {
             </div>
           )}
           <NotebookHeader
+            bookKey={sideBarBookKey}
+            activeTab={notebookActiveTab}
             isPinned={isNotebookPinned}
             isFullScreenMobile={isMobile && isFullHeightInMobile}
             handleClose={hideNotebook}
@@ -267,6 +329,10 @@ const Notebook: React.FC = () => {
           <div className='flex min-h-0 flex-1 flex-col'>
             <AIAssistant key={activeConversationId ?? 'new'} bookKey={sideBarBookKey} />
           </div>
+        ) : notebookActiveTab === 'dictionary' ? (
+          <DictionaryView dir={panelDir} />
+        ) : notebookActiveTab === 'xray' ? (
+          <XRayView key={sideBarBookKey} bookKey={sideBarBookKey} />
         ) : (
           <NotebookEditor
             bookKey={sideBarBookKey}

@@ -41,10 +41,18 @@ vi.mock('@/services/tts/WebAudioPlayer', async (importActual) => ({
   startAudioKeepAlive: () => startKeepAlive(),
   stopAudioKeepAlive: () => stopKeepAlive(),
 }));
+const releaseUnblock = vi.fn();
+const unblock = vi.fn();
+vi.mock('@/services/tts/ttsMediaBridge', async (importActual) => ({
+  ...(await importActual<typeof import('@/services/tts/ttsMediaBridge')>()),
+  releaseUnblockAudio: () => releaseUnblock(),
+  unblockAudio: () => unblock(),
+}));
 
 vi.mock('@/services/tts/TTSUtils', () => ({
   TTSUtils: {
     getPreferredClient: vi.fn().mockReturnValue(null),
+    getPreferredClientForLang: vi.fn().mockReturnValue(null),
     setPreferredClient: vi.fn(),
     setPreferredVoice: vi.fn(),
     getPreferredVoice: vi.fn().mockReturnValue(null),
@@ -77,10 +85,12 @@ vi.mock('@/utils/lang', () => ({
 
 vi.mock('foliate-js/tts.js', () => ({
   TTS: vi.fn().mockImplementation(function (this: Record<string, unknown>) {
+    // A section of 20 paragraphs: stepping back into one reads to its end.
+    let paragraphs = 20;
     Object.assign(this, {
       start: vi.fn().mockReturnValue('<speak>hello</speak>'),
       resume: vi.fn().mockReturnValue('<speak>hello</speak>'),
-      next: vi.fn().mockReturnValue('<speak>next</speak>'),
+      next: vi.fn(() => (paragraphs-- > 0 ? '<speak>next</speak>' : undefined)),
       prev: vi.fn().mockReturnValue('<speak>prev</speak>'),
       nextMark: vi.fn().mockReturnValue('<speak>nextMark</speak>'),
       prevMark: vi.fn().mockReturnValue('<speak>prevMark</speak>'),
@@ -226,6 +236,127 @@ describe('TTSController', () => {
     vi.restoreAllMocks();
   });
 
+  describe('iOS Web TTS silent audio ownership', () => {
+    beforeEach(() => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)',
+      );
+      releaseUnblock.mockClear();
+      unblock.mockClear();
+      speakingControllers.push(controller);
+    });
+
+    test('releases the silent audio once reading starts with Web TTS', async () => {
+      vi.mocked(TTSUtils.getPreferredClient).mockReturnValueOnce('web');
+      await controller.init();
+      await controller.initViewTTS(0);
+      expect(
+        releaseUnblock,
+        'the silent audio is left alone until reading starts',
+      ).not.toHaveBeenCalled();
+
+      await controller.speak('<speak>hello</speak>');
+
+      expect(controller.ttsClient).toBe(controller.ttsWebClient);
+      expect(releaseUnblock, 'the silent audio is released for Web TTS').toHaveBeenCalled();
+      expect(unblock, 'the silent audio stays released').not.toHaveBeenCalled();
+    });
+
+    test("releases it when the book's language picks Web TTS", async () => {
+      await controller.init();
+      await controller.initViewTTS(0);
+      expect(controller.ttsClient).toBe(controller.ttsEdgeClient);
+      expect(unblock, 'the silent audio is left alone until reading starts').not.toHaveBeenCalled();
+
+      vi.mocked(TTSUtils.getPreferredClientForLang).mockReturnValueOnce('web');
+      await controller.setLang('ja');
+      await controller.speak('<speak>hello</speak>');
+
+      expect(controller.ttsClient).toBe(controller.ttsWebClient);
+      expect(releaseUnblock, 'the silent audio is released for Web TTS').toHaveBeenCalled();
+      expect(unblock, 'the silent audio stays released').not.toHaveBeenCalled();
+    });
+
+    test('restores it when switching from Web TTS to Edge', async () => {
+      controller.ttsEdgeVoices = [{ id: 'edge-voice-1', name: 'Edge', lang: 'ja-JP' }];
+      await controller.initViewTTS(0);
+
+      await controller.setVoice('unknown-voice', 'ja');
+      await controller.start();
+      expect(controller.ttsClient).toBe(controller.ttsWebClient);
+      expect(releaseUnblock, 'the silent audio is released for Web TTS').toHaveBeenCalledTimes(1);
+
+      await controller.stop();
+      await controller.setVoice('edge-voice-1', 'ja');
+      await controller.start();
+      expect(controller.ttsClient).toBe(controller.ttsEdgeClient);
+      expect(unblock, 'the silent audio is restored for Edge').toHaveBeenCalledTimes(1);
+    });
+
+    test('plays the silent audio for a voice change only in the browser on iOS', () => {
+      controller.unblockSilentAudio();
+      expect(unblock, 'played in the browser on iOS').toHaveBeenCalledTimes(1);
+
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      );
+      controller.unblockSilentAudio();
+      expect(unblock, 'left alone on Windows').toHaveBeenCalledTimes(1);
+
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)',
+      );
+      const iosApp = new TTSController(createMockAppService(false, true), mockView, false);
+      iosApp.unblockSilentAudio();
+      expect(unblock, 'left alone in the iOS app').toHaveBeenCalledTimes(1);
+    });
+
+    test('leaves the silent audio alone for Web TTS on Windows', async () => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      );
+      await controller.initViewTTS(0);
+
+      await controller.setVoice('unknown-voice', 'ja');
+      await controller.start();
+
+      expect(releaseUnblock).not.toHaveBeenCalled();
+      expect(unblock).not.toHaveBeenCalled();
+    });
+
+    // iPadOS Safari sends a desktop ("Macintosh") user agent.
+    test('releases it for Web TTS in the browser on iPad', async () => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15',
+      );
+      Object.defineProperty(navigator, 'maxTouchPoints', { value: 5, configurable: true });
+      try {
+        await controller.initViewTTS(0);
+
+        await controller.setVoice('unknown-voice', 'ja');
+        await controller.start();
+
+        expect(controller.ttsClient).toBe(controller.ttsWebClient);
+        expect(releaseUnblock, 'the silent audio is released on iPad').toHaveBeenCalled();
+      } finally {
+        Reflect.deleteProperty(navigator, 'maxTouchPoints');
+      }
+    });
+
+    test('leaves it alone for Web TTS in the browser on a Mac', async () => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15',
+      );
+      await controller.initViewTTS(0);
+
+      await controller.setVoice('unknown-voice', 'ja');
+      await controller.start();
+
+      expect(releaseUnblock).not.toHaveBeenCalled();
+      expect(unblock).not.toHaveBeenCalled();
+    });
+  });
+
   describe('constructor', () => {
     test('sets initial state to stopped', () => {
       expect(controller.state).toBe('stopped');
@@ -273,7 +404,32 @@ describe('TTSController', () => {
       expect(c.ttsNativeClient).not.toBeNull();
     });
 
-    test('does not create native client when neither Android nor iOS', () => {
+    test('creates and selects Linux system voices offline', async () => {
+      const linuxService = { ...createMockAppService(), isLinuxApp: true };
+      const c = new TTSController(linuxService, mockView);
+      expect(c.ttsNativeClient).not.toBeNull();
+      const voices = [{ id: 'speechd:espeak-ng:English', name: 'English', lang: 'en' }];
+      vi.mocked(c.ttsNativeClient!.getAllVoices).mockResolvedValue(voices);
+      vi.mocked(c.ttsEdgeClient.init).mockResolvedValue(false);
+      vi.mocked(c.ttsWebClient.init).mockResolvedValue(false);
+      await c.init();
+      expect(c.ttsNativeVoices).toEqual(voices);
+      expect(c.ttsClient).toBe(c.ttsNativeClient);
+      await c.setVoice(voices[0]!.id, 'en');
+      expect(c.ttsNativeClient!.setVoice).toHaveBeenCalledWith(voices[0]!.id);
+    });
+
+    test('keeps the other engines available when speech-dispatcher is unavailable', async () => {
+      const linuxService = { ...createMockAppService(), isLinuxApp: true };
+      const c = new TTSController(linuxService, mockView);
+      expect(c.ttsNativeClient).not.toBeNull();
+      vi.mocked(c.ttsNativeClient!.init).mockResolvedValue(false);
+      await c.init();
+      expect(c.ttsNativeVoices).toEqual([]);
+      expect(c.ttsClient).toBe(c.ttsEdgeClient);
+    });
+
+    test('does not create native client on other desktop platforms or web', () => {
       expect(controller.ttsNativeClient).toBeNull();
     });
 
@@ -387,7 +543,7 @@ describe('TTSController', () => {
 
       expect(controller.ttsClient.name).toBe('edge');
       expect(controller.state).toBe('setvoice-paused');
-      expect(TTSUtils.setPreferredClient).toHaveBeenCalledWith('edge');
+      expect(TTSUtils.setPreferredClient).toHaveBeenCalledWith('edge', '');
       expect(TTSUtils.setPreferredVoice).toHaveBeenCalledWith('edge', 'en', 'edge-voice-1');
     });
 
@@ -838,6 +994,17 @@ describe('TTSController', () => {
       expect(String(getCFICalls[0]![1])).toBe('Hello brave world');
     });
 
+    test('reapplyCurrentHighlight keeps the sentence of a voice that reports no words', async () => {
+      await armWithSentence(makeSentenceRange());
+      controller.state = 'playing';
+      controller.prepareSpeakWords([]);
+      getOverlayer().add.mockClear();
+
+      controller.reapplyCurrentHighlight();
+
+      expect(addedKeys()).toEqual(['tts-sentence', 'tts-highlight']);
+    });
+
     test('dispatchSpeakWord emits tts-highlight-word for word-level page following', async () => {
       await armWithSentence(makeSentenceRange());
       controller.prepareSpeakWords(['Hello', 'brave', 'world']);
@@ -1101,6 +1268,132 @@ describe('TTSController', () => {
     });
   });
 
+  test('does not save the outgoing text under the next section while it opens', async () => {
+    await controller.initViewTTS(0);
+    vi.mocked(mockView.tts!.next).mockReturnValue(undefined);
+    vi.mocked(mockView.tts!.getLastRange).mockReturnValue({
+      toString: () => 'Outgoing passage',
+    } as Range);
+    expect(controller.getSpokenSentence()?.text).toBe('Outgoing passage');
+
+    let releaseSection!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      releaseSection = resolve;
+    });
+    let notifyOpening!: () => void;
+    const startedOpening = new Promise<void>((resolve) => {
+      notifyOpening = resolve;
+    });
+    controller.onSectionChange = async () => {
+      notifyOpening();
+      await opening;
+    };
+    const advancing = controller.forward();
+    await startedOpening;
+    try {
+      expect(controller.getSpokenSentence()).toBeNull();
+    } finally {
+      releaseSection();
+      await advancing;
+    }
+  });
+
+  // A fixed-layout page is a frame of its own: its text is measured from the
+  // page, while the scrolled renderer counts from the book's start.
+  describe('isSoundingSentenceOnScreen on a fixed-layout page', () => {
+    const sentenceAt = (top: number) => {
+      const frame = document.createElement('iframe');
+      // The page's top is 150px above the view's, drawn at 1.5x its 1000px
+      // layout height.
+      frame.getBoundingClientRect = () => ({ x: 0, y: -100, width: 900, height: 1500 }) as DOMRect;
+      Object.defineProperty(frame, 'offsetHeight', { value: 1000 });
+      return {
+        startContainer: { ownerDocument: { defaultView: { frameElement: frame } } },
+        getClientRects: () => [{ x: 40, y: top, width: 300, height: 20 }],
+      } as unknown as Range;
+    };
+
+    beforeEach(() => {
+      Object.assign(mockView.book, { rendition: { layout: 'pre-paginated' } });
+      // The view shows 5000px to 5476px down the book, 50px down the window.
+      Object.assign(mockView.renderer, {
+        scrolled: true,
+        sideProp: 'height',
+        start: 5000,
+        end: 5476,
+        getBoundingClientRect: () => ({ x: 0, y: 50, width: 600, height: 476 }) as DOMRect,
+      });
+    });
+
+    test('counts a sentence shown on the page as on screen', () => {
+      // At 300 on the page: 5000 + (-100 - 50) + 300 x 1.5 = 5300.
+      mockView.tts = { getLastRange: () => sentenceAt(300) } as unknown as FoliateView['tts'];
+      expect(controller.isSoundingSentenceOnScreen()).toBe(true);
+    });
+
+    test('counts a sentence below the view as off screen', () => {
+      // At 500 on the page: 4850 + 750 = 5600, past 5476.
+      mockView.tts = { getLastRange: () => sentenceAt(500) } as unknown as FoliateView['tts'];
+      expect(controller.isSoundingSentenceOnScreen()).toBe(false);
+    });
+
+    // Scrolled a little further by the reader, the next page is under the
+    // middle of the view while the page being read is still on screen.
+    test('highlights the sentence on its own page while the next page is shown', async () => {
+      const overlayerOf = () => ({ remove: vi.fn(), add: vi.fn() });
+      const page = { doc: document, index: 1, overlayer: overlayerOf() };
+      const nextPage = { doc: document, index: 2, overlayer: overlayerOf() };
+      Object.assign(mockView.renderer, { getContents: () => [page, nextPage], primaryIndex: 2 });
+      vi.mocked(mockView.resolveCFI).mockReturnValue({
+        index: 1,
+        anchor: () => document.createRange(),
+      });
+      await controller.initViewTTS(1);
+      mockView.tts = {
+        getLastRange: () => document.createRange(),
+      } as unknown as FoliateView['tts'];
+
+      controller.reapplyCurrentHighlight();
+
+      expect(page.overlayer.add).toHaveBeenCalled();
+      expect(nextPage.overlayer.add).not.toHaveBeenCalled();
+    });
+  });
+
+  // Vertical text scrolls sideways, and foliate counts its start and end from
+  // the section's right edge, while a rect counts from the left (#8639).
+  describe('isSoundingSentenceOnScreen in vertical text', () => {
+    const sentenceAt = (x: number) =>
+      ({
+        startContainer: document.body,
+        getClientRects: () => [{ x, y: 40, width: 30, height: 300 }],
+      }) as unknown as Range;
+
+    beforeEach(() => {
+      // A 1648px wide section, shown from 1077px to 2277px from its right
+      // edge: near its end, with the next section filling the rest.
+      Object.assign(mockView.renderer, {
+        scrolled: true,
+        sideProp: 'width',
+        start: 1077,
+        end: 2277,
+        viewSize: 1648,
+      });
+    });
+
+    test("counts a sentence near the view's right edge as on screen", () => {
+      // 1648 - 561 = 1087px from the right edge, 10px inside the view.
+      mockView.tts = { getLastRange: () => sentenceAt(531) } as unknown as FoliateView['tts'];
+      expect(controller.isSoundingSentenceOnScreen()).toBe(true);
+    });
+
+    test('counts a sentence scrolled past on the right as off screen', () => {
+      // 118px to 148px from the right edge, before the view's start.
+      mockView.tts = { getLastRange: () => sentenceAt(1500) } as unknown as FoliateView['tts'];
+      expect(controller.isSoundingSentenceOnScreen()).toBe(false);
+    });
+  });
+
   describe('getSpokenSentence', () => {
     test('returns the trimmed text and cfi of the current sentence', async () => {
       await controller.initViewTTS(0);
@@ -1149,6 +1442,60 @@ describe('TTSController', () => {
       vi.mocked(mockView.getCFI).mockReturnValue('cfi-current');
 
       expect(controller.getSpokenSentence()).toBeNull();
+    });
+
+    // A paired audiobook knows only which chapter plays; its range is the
+    // whole mapped chapter (#6060).
+    test('returns null for a paired audiobook', async () => {
+      await controller.initViewTTS(0);
+      mockView.tts = {
+        getLastRange: vi.fn().mockReturnValue({ toString: () => 'A whole mapped chapter.' }),
+      } as unknown as FoliateView['tts'];
+      vi.mocked(mockView.getCFI).mockReturnValue('cfi-chapter');
+      controller.ttsClient.getCapabilities = vi.fn().mockReturnValue({
+        textHighlight: false,
+      }) as unknown as typeof controller.ttsClient.getCapabilities;
+
+      expect(controller.getSpokenSentence()).toBeNull();
+      expect(controller.getSpokenParagraph()).toBeNull();
+    });
+  });
+
+  describe('getSpokenParagraph', () => {
+    const speak = (html: string, select: (doc: Document) => Range) => {
+      const doc = document.implementation.createHTMLDocument();
+      doc.body.innerHTML = html;
+      mockView.tts = {
+        getLastRange: vi.fn().mockReturnValue(select(doc)),
+      } as unknown as FoliateView['tts'];
+      vi.mocked(mockView.getCFI).mockImplementation((_index, range) => `cfi:${range}`);
+    };
+
+    test('returns the paragraph the spoken sentence is in', async () => {
+      await controller.initViewTTS(0);
+      speak('<p>Before.</p><p>\n  First one. <em>Second</em> one.\n</p><p>After.</p>', (doc) => {
+        const range = doc.createRange();
+        range.selectNodeContents(doc.querySelector('em')!);
+        range.setEnd(doc.querySelector('em')!.nextSibling!, 5);
+        return range;
+      });
+
+      expect(controller.getSpokenParagraph()).toEqual({
+        cfi: 'cfi:First one. Second one.',
+        text: 'First one. Second one.',
+      });
+    });
+
+    // foliate reads a PDF text layer sentence by sentence; the layer is a page.
+    test('keeps the sentence in a PDF text layer', async () => {
+      await controller.initViewTTS(0);
+      speak('<div class="textLayer"><span>One line.</span><span>Next line.</span></div>', (doc) => {
+        const range = doc.createRange();
+        range.selectNodeContents(doc.querySelector('span')!.firstChild!);
+        return range;
+      });
+
+      expect(controller.getSpokenParagraph()?.text).toBe('One line.');
     });
   });
 
@@ -1460,6 +1807,139 @@ describe('TTSController', () => {
 
       expect(forwardSpy).toHaveBeenCalledWith(false, true);
       vi.useRealTimers();
+    });
+
+    test('a system voice starts the next paragraph without sleeping the gap first', async () => {
+      // The OS engine takes its own ~0.2-0.6 s to start every utterance. The
+      // gap slept on top of that made paragraph starts pause about twice as
+      // long as with any other engine (#8037).
+      vi.useFakeTimers();
+      await controller.init();
+      await controller.initViewTTS(0);
+      controller.setParagraphGap(0.3);
+      controller.ttsClient.getCapabilities = vi.fn().mockReturnValue({
+        wordBoundaries: false,
+        mediaClock: false,
+        gapControl: false,
+        liveRateChange: false,
+      });
+      const forwardSpy = vi.spyOn(controller, 'forward').mockResolvedValue();
+      speakingControllers.push(controller);
+
+      await controller.speak('<speak>hello</speak>');
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(forwardSpy).toHaveBeenCalledWith(false, true);
+      vi.useRealTimers();
+    });
+  });
+
+  // Stepping back from the opening of a section (a PDF page, an EPUB chapter)
+  // lands on the end of the previous one, not on its first paragraph (#7065).
+  describe('stepping back into the previous section', () => {
+    const page = (text: string) => {
+      const doc = document.implementation.createHTMLDocument();
+      doc.body.innerHTML = text;
+      return doc;
+    };
+
+    let restoreMocks: () => void;
+    let pages: Document[];
+
+    beforeEach(async () => {
+      const { TTS: RealTTS } =
+        await vi.importActual<typeof import('foliate-js/tts.js')>('foliate-js/tts.js');
+      const { textWalker } = await vi.importActual<typeof import('foliate-js/text-walker.js')>(
+        'foliate-js/text-walker.js',
+      );
+      const { parseSSMLMarks } = await import('@/utils/ssml');
+      const { TTS } = await import('foliate-js/tts.js');
+      const mockedParse = vi.mocked(parseSSMLMarks).getMockImplementation()!;
+      const mockedTTS = vi.mocked(TTS).getMockImplementation()!;
+      restoreMocks = () => {
+        vi.mocked(parseSSMLMarks).mockImplementation(mockedParse);
+        vi.mocked(TTS).mockImplementation(mockedTTS);
+      };
+      // Like the real parser, a mark over punctuation alone is no mark.
+      vi.mocked(parseSSMLMarks).mockImplementation((ssml: string) => ({
+        plainText: '',
+        marks: [...ssml.matchAll(/<mark name="([^"]+)"\s*\/>([^<]*)/g)]
+          .filter(([, , text]) => !/^[\p{P}\p{S}\s]*$/u.test(text!))
+          .map(([, name, text]) => ({
+            offset: 0,
+            name: name!,
+            text: text!.trim(),
+            language: 'en',
+          })),
+      }));
+      vi.mocked(TTS).mockImplementation(function (doc: Document) {
+        return new RealTTS(doc, textWalker, () => NodeFilter.FILTER_ACCEPT, vi.fn(), 'sentence');
+      } as unknown as typeof TTS);
+      controller.ttsClient.getGranularities = vi.fn().mockReturnValue(['sentence']);
+
+      pages = [
+        page('<p>Page one opens.</p><p>Page one goes on. Page one ends.</p>'),
+        page('<p>Page two opens.</p>'),
+      ];
+      (mockView.renderer as unknown as Record<string, unknown>)['getContents'] = () => {
+        const index = controller.getSectionIndex() ?? 0;
+        return [{ doc: pages[index], index, overlayer: { remove: vi.fn(), add: vi.fn() } }];
+      };
+      await controller.initViewTTS(1);
+      mockView.tts!.start();
+    });
+
+    afterEach(() => restoreMocks());
+
+    test('the previous sentence is the last sentence of the previous section', async () => {
+      await controller.backward(true);
+
+      expect(controller.getSectionIndex()).toBe(0);
+      expect(mockView.tts!.getLastRange()?.toString()).toBe('Page one ends.');
+    });
+
+    test('the previous paragraph is the last paragraph of the previous section', async () => {
+      await controller.backward();
+
+      expect(controller.getSectionIndex()).toBe(0);
+      expect(mockView.tts!.resume()).toContain('Page one goes on.');
+    });
+
+    // A closing divider has no sentence to speak; landing on it would hand
+    // playback straight back to the page the user left.
+    const withDivider = () =>
+      page('<p>Page one opens.</p><p>Page one goes on. Page one ends.</p><p>***</p>');
+
+    test('the previous sentence passes over a closing block with nothing to speak', async () => {
+      pages[0] = withDivider();
+      await controller.backward(true);
+      expect(mockView.tts!.getLastRange()?.toString()).toBe('Page one ends.');
+    });
+
+    test('the previous paragraph passes over a closing block with nothing to speak', async () => {
+      pages[0] = withDivider();
+      await controller.backward();
+      expect(mockView.tts!.resume()).toContain('Page one goes on.');
+    });
+
+    const spokenMarks = () => {
+      const spoken: string[] = [];
+      controller.addEventListener('tts-speak-mark', (e) =>
+        spoken.push((e as CustomEvent<{ text: string }>).detail.text),
+      );
+      return spoken;
+    };
+
+    test('a paused step back by sentence shows the sentence it lands on', async () => {
+      const spoken = spokenMarks();
+      await controller.backward(true);
+      expect(spoken).toEqual(['Page one ends.']);
+    });
+
+    test('a paused step back by paragraph shows the paragraph it lands on', async () => {
+      const spoken = spokenMarks();
+      await controller.backward();
+      expect(spoken).toEqual(['Page one goes on.']);
     });
   });
 
@@ -1780,6 +2260,80 @@ describe('TTSController', () => {
       expect(controller.state).toBe('forward-paused');
     });
 
+    // A system voice plays out a sentence paused in its last second, so the
+    // first utterance ends after the Pause.
+    const pauseNearSentenceEnd = async () => {
+      let finishSentence!: () => void;
+      const sentenceEnd = new Promise<void>((resolve) => (finishSentence = resolve));
+      let count = 0;
+      controller.ttsClient.speak = vi.fn().mockImplementation(async function* (
+        _ssml: string,
+        _signal: AbortSignal,
+        preload?: boolean,
+      ): AsyncGenerator<TTSMessageEvent> {
+        if (preload || count++ > 0) return;
+        yield { code: 'boundary', mark: '0' };
+        await sentenceEnd;
+        yield { code: 'end' };
+      });
+      await controller.speak('<speak>hello</speak>');
+      await flush();
+      await controller.pause();
+      finishSentence();
+      await flush();
+      expect(controller.state).toBe('paused');
+      expect(spoken()).toHaveLength(1);
+    };
+
+    test('a sentence that ends while paused is followed by the next one on Play', async () => {
+      await pauseNearSentenceEnd();
+
+      await controller.resume();
+      await flush();
+
+      expect(spoken()).toEqual(['<speak>hello</speak>', '<speak>next</speak>']);
+    });
+
+    test('sentence-by-sentence, Play after a sentence ended while paused reads the next', async () => {
+      controller.pauseAfterSentence = true;
+      await pauseNearSentenceEnd();
+
+      await controller.resume();
+      await flush();
+
+      expect(tts['nextMark']).toHaveBeenCalledTimes(1);
+      expect(spoken()).toHaveLength(2);
+    });
+
+    test.each([
+      ['', false],
+      [', sentence-by-sentence too', true],
+    ])('Play after B ended while paused goes back to A%s', async (_, pauseAfterSentence) => {
+      controller.pauseAfterSentence = pauseAfterSentence;
+      readingAt(CFI_A);
+      controller.toggleLoopPoint();
+      readingAt(CFI_B);
+      controller.toggleLoopPoint();
+      await pauseNearSentenceEnd();
+
+      await controller.resume();
+      await flush();
+
+      expect(mockView.resolveCFI).toHaveBeenCalledWith(CFI_A);
+      expect(spoken()).toHaveLength(2);
+    });
+
+    test('Next Sentence after a sentence ended while paused moves on once, still paused', async () => {
+      await pauseNearSentenceEnd();
+
+      await controller.forward(true);
+      await flush();
+
+      expect(tts['nextMark']).toHaveBeenCalledTimes(1);
+      expect(spoken()).toHaveLength(1);
+      expect(controller.state).toBe('forward-paused');
+    });
+
     test('the A-B range is tinted in the book until the loop is cleared', () => {
       const content = (
         mockView.renderer.getContents() as { doc: Document; overlayer: Mocked }[]
@@ -2064,6 +2618,20 @@ describe('TTSController', () => {
       expect(startKeepAlive).not.toHaveBeenCalled();
     });
 
+    // #8141: what ttsMediaBridge tells Android's media service, which pauses
+    // and resumes the native narration player itself while the page is frozen.
+    test('reports native playout from the active engine', async () => {
+      const c = await makeAndroidNativeController();
+      expect(c.nativePlayout).toBe(false);
+
+      vi.spyOn(c.ttsClient, 'getCapabilities').mockReturnValue({
+        ...c.ttsClient.getCapabilities(),
+        nativePlayout: true,
+      });
+
+      expect(c.nativePlayout).toBe(true);
+    });
+
     test('does not start the keep-alive off Android', async () => {
       // Default controller: appService.isAndroidApp === false, web engine.
       await controller.initViewTTS(0);
@@ -2110,6 +2678,105 @@ describe('TTSController', () => {
       expect(startKeepAlive).toHaveBeenCalled();
     });
 
+    // The tone keeps an audio output open, so a session left paused held one
+    // open for good and kept a sleeping BOOX from suspending (#7546).
+    // Transport still reaches the page for as long as Media3 keeps a paused
+    // player in the foreground.
+    test.each([
+      ['native', false],
+      ['Edge', true],
+    ] as const)('drops the keep-alive once a paused %s session has idled for ten minutes', async (_engine, buffered) => {
+      const c = await makeAndroidNativeController();
+      if (buffered) c.ttsClient = c.ttsEdgeClient;
+      vi.spyOn(c, 'forward').mockResolvedValue();
+      c.speak('<speak>hello</speak>');
+      await vi.waitFor(() => expect(c.state).toBe('playing'), { timeout: 5000 });
+      vi.useFakeTimers();
+      try {
+        await c.pause();
+        expect(startKeepAlive).toHaveBeenCalled();
+        stopKeepAlive.mockClear();
+
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000 - 1);
+        expect(stopKeepAlive).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(stopKeepAlive).toHaveBeenCalled();
+        expect(c.state).toContain('paused');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test('a session played again before the limit keeps its keep-alive', async () => {
+      const c = await makeAndroidNativeController();
+      vi.spyOn(c, 'forward').mockResolvedValue();
+      c.speak('<speak>hello</speak>');
+      await vi.waitFor(() => expect(c.state).toBe('playing'), { timeout: 5000 });
+      vi.useFakeTimers();
+      try {
+        await c.pause();
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+        c.speak('<speak>hello again</speak>');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(c.state).toBe('playing');
+        stopKeepAlive.mockClear();
+
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+        expect(stopKeepAlive).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test('a session parked by sentence-by-sentence mode drops the keep-alive after ten minutes', async () => {
+      const c = await makeAndroidNativeController();
+      let count = 0;
+      c.ttsClient.speak = vi.fn().mockImplementation(async function* (
+        _ssml: string,
+        _signal: AbortSignal,
+        preload?: boolean,
+      ): AsyncGenerator<TTSMessageEvent> {
+        if (preload || count++ > 0) return;
+        yield { code: 'end' };
+      });
+      c.pauseAfterSentence = true;
+      vi.useFakeTimers();
+      try {
+        await c.speak('<speak>hello</speak>');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(c.state).toBe('forward-paused');
+        stopKeepAlive.mockClear();
+
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+        expect(stopKeepAlive).toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // A direct-speak engine that pauses in place (Web Speech) resumes through
+    // resume(), not a new speak(), so the tone dropped at the limit must come
+    // back there or the hidden page stalls between sentences again (#4408).
+    test('resuming in place after the limit restores the keep-alive', async () => {
+      const c = await makeAndroidNativeController();
+      vi.spyOn(c, 'forward').mockResolvedValue();
+      c.speak('<speak>hello</speak>');
+      await vi.waitFor(() => expect(c.state).toBe('playing'), { timeout: 5000 });
+      vi.useFakeTimers();
+      try {
+        await c.pause();
+        expect(c.state).toBe('paused');
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+        expect(stopKeepAlive).toHaveBeenCalled();
+        startKeepAlive.mockClear();
+
+        await c.resume();
+        expect(startKeepAlive).toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     test('does not keep the page awake while paused off Android', async () => {
       await controller.initViewTTS(0);
       vi.spyOn(controller, 'forward').mockResolvedValue();
@@ -2132,6 +2799,65 @@ describe('TTSController', () => {
 
       expect(stopKeepAlive).toHaveBeenCalled();
     });
+  });
+
+  test.each([
+    'preload',
+    'preprocess',
+  ] as const)('a skipped utterance awaiting %s cannot abort the speech that replaced it (#7065)', async (pendingStage) => {
+    await controller.initViewTTS(0);
+    controller.ttsClient = controller.ttsEdgeClient;
+    vi.spyOn(controller, 'preloadNextSSML').mockResolvedValue();
+    let finishOldPreload!: () => void;
+    const oldPreload = new Promise<void>((resolve) => {
+      finishOldPreload = resolve;
+    });
+    const preprocess = vi.fn(async (ssml: string) => {
+      if (pendingStage === 'preprocess' && ssml.includes('old')) await oldPreload;
+      return ssml;
+    });
+    controller.preprocessCallback = preprocess;
+    const playbackSignals: AbortSignal[] = [];
+    vi.mocked(controller.ttsClient.speak).mockImplementation(
+      async function* (ssml, signal, preload) {
+        if (preload) {
+          if (pendingStage === 'preload' && ssml.includes('old')) await oldPreload;
+          return;
+        }
+        playbackSignals.push(signal);
+        yield { code: 'boundary', mark: '0' };
+        if (!signal.aborted) {
+          await new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true }),
+          );
+        }
+      },
+    );
+
+    await controller.speak('<speak>old uncached sentence</speak>');
+    await vi.waitFor(() => {
+      if (pendingStage === 'preload') {
+        expect(controller.ttsClient.speak).toHaveBeenCalledWith(
+          '<speak>old uncached sentence</speak>',
+          expect.anything(),
+          true,
+        );
+      } else {
+        expect(preprocess).toHaveBeenCalledWith('<speak>old uncached sentence</speak>');
+      }
+    });
+    await controller.forward(true);
+    await vi.waitFor(() => expect(playbackSignals).toHaveLength(1));
+    expect(playbackSignals[0]!.aborted).toBe(false);
+
+    finishOldPreload();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(
+      playbackSignals[0]!.aborted,
+      'finishing a skipped preload must leave the new utterance playing',
+    ).toBe(false);
+    expect(controller.state).toBe('playing');
+    expect(playbackSignals).toHaveLength(1);
   });
 
   describe('preloadSSML', () => {

@@ -1,6 +1,8 @@
 import React from 'react';
 import { useRouter } from 'next/navigation';
 import { MdArrowBack } from 'react-icons/md';
+import { useEnv } from '@/context/EnvContext';
+import { useKeyDownActions } from '@/hooks/useKeyDownActions';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { navigateToLibrary } from '@/utils/nav';
@@ -20,6 +22,7 @@ interface GroupHeaderProps {
 const GroupHeader: React.FC<GroupHeaderProps> = ({ groupBy, groupName, localized }) => {
   const _ = useTranslation();
   const router = useRouter();
+  const { appService } = useEnv();
   const iconSize = useResponsiveSize(20);
 
   const handleBack = () => {
@@ -37,6 +40,10 @@ const GroupHeader: React.FC<GroupHeaderProps> = ({ groupBy, groupName, localized
     params.delete('shelf');
     navigateToLibrary(router, params.toString());
   };
+
+  // Android system Back leaves the group like the arrow does (#7773). The
+  // page's breadcrumb Back handler only covers folder groups.
+  useKeyDownActions({ onCancel: handleBack, enabled: !!appService?.isAndroidApp });
 
   // Get localized label for the group type
   const getGroupTypeLabel = (): string => {
@@ -63,7 +70,7 @@ const GroupHeader: React.FC<GroupHeaderProps> = ({ groupBy, groupName, localized
         className='btn btn-ghost btn-sm h-8 min-h-8 px-2'
         aria-label={_('Back to library')}
       >
-        <MdArrowBack size={iconSize} />
+        <MdArrowBack size={iconSize} className='rtl:-scale-x-100' />
       </button>
       <div className='flex items-center gap-2 overflow-hidden'>
         <span className='text-neutral-content text-sm'>{getGroupTypeLabel()}:</span>

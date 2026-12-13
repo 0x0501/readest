@@ -9,6 +9,7 @@ import { FaGithub } from 'react-icons/fa';
 import { IoArrowBack } from 'react-icons/io5';
 import { MdKey } from 'react-icons/md';
 import { useAuth } from '@/context/AuthContext';
+import { useEnv } from '@/context/EnvContext';
 import { useTheme } from '@/hooks/useTheme';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useTurnstile } from '@/hooks/useTurnstile';
@@ -16,13 +17,19 @@ import { authClient } from '@/libs/auth/client';
 import { isWebAppPlatform } from '@/services/environment';
 import { getRuntimeConfig } from '@/services/runtimeConfig';
 import { useThemeStore } from '@/store/themeStore';
+import { useReaderStore } from '@/store/readerStore';
 
 type Mode = 'sign-in' | 'sign-up';
+
+// A book stays open in the reader beneath while the login page sits over it
+// (the reader keeps its books when a page opens on top, #6607).
+const isReaderBeneath = () => Object.keys(useReaderStore.getState().viewStates).length > 0;
 
 export default function AuthPage() {
   const _ = useTranslation();
   const router = useRouter();
   const { user } = useAuth();
+  const { appService } = useEnv();
   const { safeAreaInsets } = useThemeStore();
   useTheme({ systemUIVisible: false });
   const [mode, setMode] = useState<Mode>('sign-in');
@@ -36,17 +43,23 @@ export default function AuthPage() {
   // cannot be satisfied from, so there is nothing to offer there.
   const passkeysAvailable = isWebAppPlatform();
 
-  const redirectTo =
+  const redirect =
     typeof window === 'undefined'
-      ? '/library'
-      : (new URLSearchParams(window.location.search).get('redirect') ?? '/library');
+      ? null
+      : new URLSearchParams(window.location.search).get('redirect');
+  const redirectTo =
+    redirect?.startsWith('/') && !redirect.startsWith('//') && !redirect.includes('\\')
+      ? redirect
+      : '/library';
 
   // AuthProvider is what notices the session; this page only has to leave once
   // it has. That covers the OAuth return too, which lands back here with a
   // cookie already set rather than on a callback page of its own.
   useEffect(() => {
-    if (user) router.replace(redirectTo);
-  }, [user, redirectTo, router]);
+    if (!user) return;
+    if (redirect && isReaderBeneath()) router.back();
+    else router.replace(redirectTo);
+  }, [user, redirect, redirectTo, router]);
 
   // Conditional UI: asks the platform to offer any passkey for this site through
   // the browser's own autofill, which is what puts Face ID in the iPhone's
@@ -99,18 +112,23 @@ export default function AuthPage() {
   };
 
   return (
-    <div className='bg-base-100 flex min-h-screen items-center justify-center'>
+    <div className='bg-base-100 flex min-h-screen items-center justify-center pb-12 pt-20'>
+      {appService?.appPlatform === 'web' && appService.hasSafeAreaInset && (
+        <div className='bg-base-100 fixed inset-x-0 top-0 z-10 h-20' />
+      )}
       <button
         aria-label={_('Go Back')}
-        onClick={() => router.back()}
+        onClick={() =>
+          redirect && !isReaderBeneath() ? router.replace(redirectTo) : router.back()
+        }
         // This screen hides the system UI, so the top inset is the whole
         // clearance the notch needs (docs/safe-area-insets.md). It adds to the
         // corner offset rather than replacing it, so nothing moves on a device
         // that reports no inset.
         style={{ marginTop: `${safeAreaInsets?.top ?? 0}px` }}
-        className='btn btn-ghost absolute left-6 top-6 h-8 min-h-8 w-8 p-0'
+        className='btn btn-ghost fixed start-6 top-6 z-20 h-8 min-h-8 w-8 p-0'
       >
-        <IoArrowBack className='text-base-content' />
+        <IoArrowBack className='text-base-content rtl:-scale-x-100' />
       </button>
 
       <div className='w-full max-w-sm px-8'>

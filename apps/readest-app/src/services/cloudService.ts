@@ -11,6 +11,8 @@ import {
   uploadFile,
   uploadReplicaFile,
   deleteFile as deleteCloudFile,
+  listAllFiles,
+  purgeFiles,
   createProgressHandler,
   batchGetDownloadUrls,
 } from '@/libs/storage';
@@ -19,6 +21,26 @@ import { ProgressHandler } from '@/utils/transfer';
 import { CLOUD_BOOKS_SUBDIR, CLOUD_REPLICAS_SUBDIR } from './constants';
 import { isBookFileContentSource, resolveBookContentSource } from './bookContent';
 import { getAbsOfflineDir } from '@/utils/audiobook';
+import { isBookDataFileKey } from '@/utils/bookDataKey';
+import { getBookTranslationsDir } from '@/services/translators/bookSync';
+
+// A book's synced data (downloaded TTS packs) sits under its cloud folder by
+// content name, so it is found by listing, not by name. Best-effort.
+const purgeCloudBookData = async (bookHash: string): Promise<void> => {
+  try {
+    const files = await listAllFiles({ bookHash, search: `/${bookHash}/` });
+    const keys = files.map((f) => f.file_key).filter(isBookDataFileKey);
+    // The purge route takes at most 100 keys a request.
+    let failed = 0;
+    for (let i = 0; i < keys.length; i += 100) {
+      const result = await purgeFiles(keys.slice(i, i + 100), true);
+      failed += result?.failedCount ?? 0;
+    }
+    if (failed) console.warn(`Failed to delete ${failed} synced book data file(s)`);
+  } catch (error) {
+    console.warn('Failed to delete synced book data:', error);
+  }
+};
 
 export async function deleteBook(
   fs: FileSystem,
@@ -54,9 +76,11 @@ export async function deleteBook(
       // so backups and sync never pick it up); purge erases every trace of
       // the book, so drop it too. Non-purge deletes leave it: like
       // config.json, a re-downloaded book resumes with a warm audio cache.
-      const ttsCacheDir = `tts-cache/${book.hash}`;
-      if (await fs.exists(ttsCacheDir, 'Cache')) {
-        await fs.removeDir(ttsCacheDir, 'Cache', true);
+      // The same goes for its synced translation batches.
+      for (const cacheDir of [`tts-cache/${book.hash}`, getBookTranslationsDir(book.hash)]) {
+        if (await fs.exists(cacheDir, 'Cache')) {
+          await fs.removeDir(cacheDir, 'Cache', true);
+        }
       }
     }
 
@@ -94,7 +118,12 @@ export async function deleteBook(
         console.log('Failed to delete uploaded file:', error);
       }
     }
+    void purgeCloudBookData(book.hash);
     book.uploadedAt = null;
+    // The cloud row keeps `uploaded_at` until a newer row replaces it: stamp
+    // the removal the way uploadBook stamps an upload, or it is never pushed
+    // and the next pull marks the book uploaded again (#8352).
+    book.updatedAt = Math.max(Date.now(), book.updatedAt + 1);
   }
 }
 
@@ -306,6 +335,10 @@ export async function downloadBookCovers(
         }
       } catch (error) {
         console.log(`Failed to download cover file for book: '${file.lfp}'`, error);
+        // The sync still adopts the new cover hash, so mark the cover as not
+        // downloaded or it is never fetched again (#6816).
+        const book = booksLfps.get(file.lfp);
+        if (book) book.coverDownloadedAt = null;
       }
     }),
   );

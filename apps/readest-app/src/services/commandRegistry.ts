@@ -1,6 +1,6 @@
 import { Fzf, FzfResultItem, byLengthAsc } from 'fzf';
 import { SettingsPanelType } from '@/components/settings/SettingsDialog';
-import { RiFontSize, RiDashboardLine, RiTranslate, RiShareLine } from 'react-icons/ri';
+import { RiFontSize, RiDashboardLine, RiTranslate2, RiShareLine } from 'react-icons/ri';
 import { VscSymbolColor } from 'react-icons/vsc';
 import { LiaHandPointerSolid } from 'react-icons/lia';
 import { IoAccessibilityOutline } from 'react-icons/io5';
@@ -152,7 +152,7 @@ const panelIcons: Record<SettingsPanelType, IconType> = {
   Theme: VscSymbolColor,
   Control: LiaHandPointerSolid,
   TTS: PiSpeakerHigh,
-  Language: RiTranslate,
+  Language: RiTranslate2,
   AI: PiRobot,
   Integrations: RiShareLine,
   Custom: IoAccessibilityOutline,
@@ -285,6 +285,12 @@ const layoutPanelItems = [
     section: 'Paragraph',
   },
   {
+    id: 'settings.layout.removeBlankLines',
+    labelKey: _('Remove Blank Lines'),
+    keywords: ['blank', 'empty', 'line', 'paragraph', 'spacing', 'br'],
+    section: 'Paragraph',
+  },
+  {
     id: 'settings.layout.pageMargins',
     labelKey: _('Page Margins'),
     keywords: ['page', 'margin', 'edge', 'border'],
@@ -339,6 +345,12 @@ const layoutPanelItems = [
     section: 'Header & Footer',
   },
   {
+    id: 'settings.layout.solidScrolledFooter',
+    labelKey: _('Solid Footer in Scrolled Mode'),
+    keywords: ['footer', 'solid', 'scrolled', 'scroll', 'bottom', 'bar', 'band'],
+    section: 'Header & Footer',
+  },
+  {
     id: 'settings.layout.headerFooterFontSize',
     labelKey: _('Font Size'),
     keywords: ['font', 'size', 'header', 'footer', 'progress', 'page', 'number', 'text'],
@@ -377,6 +389,12 @@ const colorPanelItems = [
     section: 'Theme',
   },
   {
+    id: 'settings.color.transparentImageBackground',
+    labelKey: _('Transparent Image Background'),
+    keywords: ['image', 'white', 'background', 'transparent', 'diagram'],
+    section: 'Theme',
+  },
+  {
     id: 'settings.color.overrideBookColor',
     labelKey: _('Override Book Color'),
     keywords: ['override', 'book', 'color', 'custom'],
@@ -401,30 +419,6 @@ const colorPanelItems = [
     section: 'Highlight',
   },
   {
-    id: 'settings.tts.ttsHighlightStyle',
-    labelKey: _('TTS Highlighting'),
-    keywords: ['tts', 'highlight', 'style', 'speech', 'read', 'aloud'],
-    section: 'Highlight',
-  },
-  {
-    id: 'settings.tts.mediaMetadata',
-    labelKey: _('TTS Media Info Update Frequency'),
-    keywords: ['tts', 'media', 'metadata', 'bluetooth', 'notification', 'chapter', 'paragraph'],
-    section: 'TTS',
-  },
-  {
-    id: 'settings.tts.customServices',
-    labelKey: _('Custom TTS Services'),
-    keywords: ['tts', 'custom', 'voice', 'api key', 'openai', 'kokoro', 'speech', 'byok'],
-    section: 'TTS',
-  },
-  {
-    id: 'settings.tts.playerStyle',
-    labelKey: _('TTS Player Style'),
-    keywords: ['tts', 'player', 'mini', 'style', 'cover', 'full', 'minimal'],
-    section: 'TTS',
-  },
-  {
     id: 'settings.color.readingRuler',
     labelKey: _('Reading Ruler'),
     keywords: ['reading', 'ruler', 'line', 'guide', 'focus'],
@@ -441,6 +435,40 @@ const colorPanelItems = [
     labelKey: _('Dialogue Highlighting'),
     keywords: ['dialogue', 'dialog', 'speech', 'quote', 'highlight', 'theme'],
     section: 'Theme',
+  },
+];
+
+// tts panel items
+const ttsPanelItems = [
+  {
+    id: 'settings.tts.ttsHighlightStyle',
+    labelKey: _('TTS Highlighting'),
+    keywords: ['tts', 'highlight', 'style', 'speech', 'read', 'aloud'],
+    section: 'Highlight',
+  },
+  {
+    id: 'settings.tts.mediaMetadata',
+    labelKey: _('TTS Media Info Update Frequency'),
+    keywords: ['tts', 'media', 'metadata', 'bluetooth', 'notification', 'chapter', 'paragraph'],
+    section: 'TTS',
+  },
+  {
+    id: 'settings.tts.voices',
+    labelKey: _('Voice Library'),
+    keywords: ['tts', 'voice', 'preview', 'default', 'language', 'gender', 'read aloud'],
+    section: 'TTS',
+  },
+  {
+    id: 'settings.tts.customServices',
+    labelKey: _('Custom TTS Services'),
+    keywords: ['tts', 'custom', 'voice', 'api key', 'openai', 'kokoro', 'speech', 'byok'],
+    section: 'TTS',
+  },
+  {
+    id: 'settings.tts.playerStyle',
+    labelKey: _('TTS Player Style'),
+    keywords: ['tts', 'player', 'mini', 'style', 'cover', 'full', 'minimal'],
+    section: 'TTS',
   },
 ];
 
@@ -489,9 +517,30 @@ const controlPanelItems = [
     section: 'Pagination',
   },
   {
+    id: 'settings.control.imageViewerGesture',
+    labelKey: _('Open Images'),
+    keywords: ['image', 'viewer', 'gallery', 'tap', 'click', 'long', 'press', 'hold'],
+    section: 'Pagination',
+  },
+  {
     id: 'settings.control.showPaginationButtons',
     labelKey: _('Show Page Navigation Buttons'),
     keywords: ['show', 'pagination', 'buttons', 'navigation', 'arrows', 'chevron', 'page', 'turn'],
+    section: 'Pagination',
+  },
+  {
+    id: 'settings.control.stablePageNumbers',
+    labelKey: _('Stable Page Numbers'),
+    keywords: [
+      'stable',
+      'page',
+      'number',
+      'count',
+      'screen',
+      'calibrate',
+      'measured',
+      'pagination',
+    ],
     section: 'Pagination',
   },
   {
@@ -516,6 +565,12 @@ const controlPanelItems = [
     id: 'settings.control.copyToNotebook',
     labelKey: _('Copy to Notebook'),
     keywords: ['copy', 'notebook', 'annotation', 'excerpt'],
+    section: 'Annotation Tools',
+  },
+  {
+    id: 'settings.control.copyWithCitation',
+    labelKey: _('Copy with Citation'),
+    keywords: ['copy', 'citation', 'cite', 'reference', 'source', 'quote'],
     section: 'Annotation Tools',
   },
   {
@@ -546,6 +601,12 @@ const controlPanelItems = [
     id: 'settings.control.hideBookshelfPageButtons',
     labelKey: _('Hide Bookshelf Buttons'),
     keywords: ['eink', 'e-ink', 'library', 'bookshelf', 'previous', 'next', 'page', 'buttons'],
+    section: 'Device',
+  },
+  {
+    id: 'settings.control.alwaysShowStatusBar',
+    labelKey: _('Always Show Status Bar'),
+    keywords: ['status', 'bar', 'system', 'clock', 'battery', 'fullscreen'],
     section: 'Device',
   },
   {
@@ -750,6 +811,24 @@ const actionItems = [
   },
 ];
 
+// The panel a settings item's id names (`settings.<panel>.<item>`): Settings opens a search
+// result there and scrolls to it. The Theme panel's items are `settings.color.*`.
+const ID_PANELS: Record<string, SettingsPanelType> = {
+  font: 'Font',
+  layout: 'Layout',
+  theme: 'Theme',
+  color: 'Theme',
+  control: 'Control',
+  tts: 'TTS',
+  language: 'Language',
+  ai: 'AI',
+  integrations: 'Integrations',
+  custom: 'Custom',
+};
+
+export const getSettingsItemPanel = (itemId: string): SettingsPanelType | undefined =>
+  ID_PANELS[itemId.split('.')[1]?.toLowerCase() ?? ''];
+
 export interface CommandRegistryOptions {
   _: TranslationFunc;
   openSettingsPanel: (panel: SettingsPanelType, itemId?: string) => void;
@@ -816,6 +895,11 @@ export const buildCommandRegistry = (options: CommandRegistryOptions): CommandIt
     for (const def of aiPanelItems) {
       items.push(createSettingsItem(def, 'AI'));
     }
+  }
+
+  // add tts panel items
+  for (const def of ttsPanelItems) {
+    items.push(createSettingsItem(def, 'TTS'));
   }
 
   // add custom panel items

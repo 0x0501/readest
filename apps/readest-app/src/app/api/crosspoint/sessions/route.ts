@@ -4,7 +4,7 @@ import { DEFAULT_STATS_TRACKING_CONFIG } from '@/types/statistics';
 import {
   authenticateDevice,
   BOOK_HASH,
-  linkedBook,
+  resolveDocument,
   parseConfigProgress,
   PERCENT_PAGES,
 } from '@/libs/crosspoint';
@@ -48,7 +48,7 @@ export async function POST(request: Request) {
   try {
     const pages = await withDb(async (db) => {
       // Readest's page count once a Readest app has paginated the book, else whole percents.
-      const link = await linkedBook(db, userId, document);
+      const link = await resolveDocument(db, userId, document);
       if (link.error) throw link.error;
       const bookHash = link.bookHash ?? document;
       const config = await readBookConfig(db, userId, bookHash, false);

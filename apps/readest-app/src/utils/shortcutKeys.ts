@@ -18,6 +18,10 @@ const MODIFIER_MAP_OTHER: Record<string, string> = {
   meta: 'Win',
 };
 
+// Not a key: the highlight button in the Read Aloud player and the media
+// notification (#6060). Pressing it runs whichever action it is bound to.
+export const MEDIA_HIGHLIGHT_KEY = 'MediaHighlight';
+
 const MODIFIERS = new Set(['ctrl', 'cmd', 'alt', 'opt', 'altgr', 'shift', 'meta']);
 const MODIFIER_KEYS = new Set(['Control', 'Alt', 'AltGraph', 'Shift', 'Meta']);
 
@@ -37,7 +41,12 @@ const SPECIAL_KEYS: Record<string, string> = {
   mousex2: 'Mouse X2',
 };
 
-export const formatKeyForDisplay = (key: string, isMac: boolean): string => {
+export const formatKeyForDisplay = (
+  key: string,
+  isMac: boolean,
+  _: (text: string) => string = (text) => text,
+): string => {
+  if (key.toLowerCase() === MEDIA_HIGHLIGHT_KEY.toLowerCase()) return _('Highlight Button');
   const parts = key.split('+');
   const modMap = isMac ? MODIFIER_MAP_MAC : MODIFIER_MAP_OTHER;
 
@@ -76,7 +85,9 @@ export type ShortcutEventLike = Pick<
 > & { altGraphKey?: boolean };
 
 type KeyboardShortcutEventLike = ShortcutEventLike & {
-  getModifierState?: (key: string) => boolean;
+  // Only AltGraph is ever queried; the narrow key also accepts React's
+  // KeyboardEvent, whose getModifierState takes a ModifierKey union.
+  getModifierState?: (key: 'AltGraph') => boolean;
 };
 
 type MouseShortcutEventLike = Pick<MouseEvent, 'button'> &
@@ -98,9 +109,9 @@ const parseShortcut = (shortcut: string) => {
 
 // Whether a keyboard event matches any of the given shortcut strings. `alt`/`opt`
 // and `cmd`/`meta` are treated as equivalent, matching how shortcuts are authored.
-export const matchesShortcut = (event: ShortcutEventLike, keys: string[]): boolean => {
+export const matchesShortcut = (event: KeyboardShortcutEventLike, keys: string[]): boolean => {
   const key = event.key === '+' ? 'plus' : event.key.toLowerCase();
-  const altGraphKey = !!event.altGraphKey;
+  const altGraphKey = !!event.altGraphKey || event.getModifierState?.('AltGraph') === true;
   return keys.some((shortcut) => {
     const parsed = parseShortcut(shortcut);
     return (

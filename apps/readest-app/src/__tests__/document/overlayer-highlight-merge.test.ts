@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 // readest/readest#6578: an OCR text layer (scanned PDFs) puts every word in
 // its own span with its own jittered box, so a highlight drew one box per
 // word, with gaps between words and stepped tops and bottoms. Rects that sit
@@ -58,6 +59,20 @@ describe('Overlayer.highlight merges rects on the same line (#6578)', () => {
         { left: 653, top: 1196.9, width: 3, height: 5.8 }, // ,
         { left: 656, top: 1183.9, width: 14, height: 11.9 }, // 26
         { left: 684, top: 1188.5, width: 72, height: 17.1 }, // Produc-
+      ]),
+      { radiusPadding: 0 },
+    );
+    expect(shapes(g)).toHaveLength(1);
+  });
+
+  it('keeps a note number raised right after a word inside the line strip', () => {
+    // The same line without "0.6%": the note number overlaps the word
+    // before it by under a pixel.
+    const g = Overlayer.highlight(
+      toRects([
+        { left: 555, top: 1195.0, width: 39, height: 16.4 }, // only
+        { left: 597, top: 1183.9, width: 14, height: 11.9 }, // 26
+        { left: 625, top: 1188.5, width: 72, height: 17.1 }, // Produc-
       ]),
       { radiusPadding: 0 },
     );

@@ -44,11 +44,11 @@ export const bookShares = pgTable(
       .notNull(),
   },
   (table) => [
-    index('idx_book_shares_user_id').using('btree', table.userId.asc().nullsLast().op('uuid_ops')),
+    index('idx_book_shares_user_id').using('btree', table.userId.asc().nullsLast()),
     index('idx_book_shares_user_id_book_hash').using(
       'btree',
-      table.userId.asc().nullsLast().op('text_ops'),
-      table.bookHash.asc().nullsLast().op('text_ops'),
+      table.userId.asc().nullsLast(),
+      table.bookHash.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],
@@ -80,10 +80,7 @@ export const sendAddresses = pgTable(
     rotatedAt: timestamp('rotated_at', { withTimezone: true, mode: 'string' }),
   },
   (table) => [
-    index('idx_send_addresses_address').using(
-      'btree',
-      table.address.asc().nullsLast().op('text_ops'),
-    ),
+    index('idx_send_addresses_address').using('btree', table.address.asc().nullsLast()),
     foreignKey({
       columns: [table.userId],
       foreignColumns: [user.id],
@@ -114,10 +111,7 @@ export const sendAllowedSenders = pgTable(
       .notNull(),
   },
   (table) => [
-    index('idx_send_allowed_senders_user').using(
-      'btree',
-      table.userId.asc().nullsLast().op('uuid_ops'),
-    ),
+    index('idx_send_allowed_senders_user').using('btree', table.userId.asc().nullsLast()),
     foreignKey({
       columns: [table.userId],
       foreignColumns: [user.id],
@@ -180,9 +174,9 @@ export const sendInbox = pgTable(
   (table) => [
     index('idx_send_inbox_user_status').using(
       'btree',
-      table.userId.asc().nullsLast().op('text_ops'),
-      table.status.asc().nullsLast().op('uuid_ops'),
-      table.createdAt.asc().nullsLast().op('uuid_ops'),
+      table.userId.asc().nullsLast(),
+      table.status.asc().nullsLast(),
+      table.createdAt.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],
@@ -240,7 +234,7 @@ export const session = pgTable(
     userId: uuid().notNull(),
   },
   (table) => [
-    index('session_userId_idx').using('btree', table.userId.asc().nullsLast().op('uuid_ops')),
+    index('session_userId_idx').using('btree', table.userId.asc().nullsLast()),
     foreignKey({
       columns: [table.userId],
       foreignColumns: [user.id],
@@ -270,7 +264,7 @@ export const account = pgTable(
     updatedAt: timestamp({ withTimezone: true, mode: 'string' }).notNull(),
   },
   (table) => [
-    index('account_userId_idx').using('btree', table.userId.asc().nullsLast().op('uuid_ops')),
+    index('account_userId_idx').using('btree', table.userId.asc().nullsLast()),
     foreignKey({
       columns: [table.userId],
       foreignColumns: [user.id],
@@ -294,10 +288,7 @@ export const verification = pgTable(
       .notNull(),
   },
   (table) => [
-    index('verification_identifier_idx').using(
-      'btree',
-      table.identifier.asc().nullsLast().op('text_ops'),
-    ),
+    index('verification_identifier_idx').using('btree', table.identifier.asc().nullsLast()),
   ],
 );
 
@@ -328,12 +319,9 @@ export const apikey = pgTable(
     metadata: text(),
   },
   (table) => [
-    index('apikey_configId_idx').using('btree', table.configId.asc().nullsLast().op('text_ops')),
-    index('apikey_key_idx').using('btree', table.key.asc().nullsLast().op('text_ops')),
-    index('apikey_referenceId_idx').using(
-      'btree',
-      table.referenceId.asc().nullsLast().op('text_ops'),
-    ),
+    index('apikey_configId_idx').using('btree', table.configId.asc().nullsLast()),
+    index('apikey_key_idx').using('btree', table.key.asc().nullsLast()),
+    index('apikey_referenceId_idx').using('btree', table.referenceId.asc().nullsLast()),
   ],
 );
 
@@ -353,11 +341,8 @@ export const passkey = pgTable(
     aaguid: text(),
   },
   (table) => [
-    index('passkey_credentialID_idx').using(
-      'btree',
-      table.credentialID.asc().nullsLast().op('text_ops'),
-    ),
-    index('passkey_userId_idx').using('btree', table.userId.asc().nullsLast().op('uuid_ops')),
+    index('passkey_credentialID_idx').using('btree', table.credentialID.asc().nullsLast()),
+    index('passkey_userId_idx').using('btree', table.userId.asc().nullsLast()),
     foreignKey({
       columns: [table.userId],
       foreignColumns: [user.id],
@@ -416,10 +401,7 @@ export const crosspointDevices = pgTable(
       .notNull(),
   },
   (table) => [
-    index('idx_crosspoint_devices_user').using(
-      'btree',
-      table.userId.asc().nullsLast().op('uuid_ops'),
-    ),
+    index('idx_crosspoint_devices_user').using('btree', table.userId.asc().nullsLast()),
     foreignKey({
       columns: [table.userId],
       foreignColumns: [user.id],
@@ -439,10 +421,7 @@ export const crosspointDeviceCodes = pgTable(
     expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'string' }).notNull(),
   },
   (table) => [
-    index('idx_crosspoint_device_codes_expires').using(
-      'btree',
-      table.expiresAt.asc().nullsLast().op('timestamptz_ops'),
-    ),
+    index('idx_crosspoint_device_codes_expires').using('btree', table.expiresAt.asc().nullsLast()),
     foreignKey({
       columns: [table.userId],
       foreignColumns: [user.id],
@@ -468,22 +447,22 @@ export const files = pgTable(
     replicaId: text('replica_id'),
   },
   (table) => [
-    index('idx_files_file_key').using('btree', table.fileKey.asc().nullsLast().op('text_ops')),
+    index('idx_files_file_key').using('btree', table.fileKey.asc().nullsLast()),
     index('idx_files_file_key_deleted_at').using(
       'btree',
-      table.fileKey.asc().nullsLast().op('timestamptz_ops'),
-      table.deletedAt.asc().nullsLast().op('text_ops'),
+      table.fileKey.asc().nullsLast(),
+      table.deletedAt.asc().nullsLast(),
     ),
     index('idx_files_replica_lookup').using(
       'btree',
-      table.userId.asc().nullsLast().op('uuid_ops'),
-      table.replicaKind.asc().nullsLast().op('uuid_ops'),
-      table.replicaId.asc().nullsLast().op('uuid_ops'),
+      table.userId.asc().nullsLast(),
+      table.replicaKind.asc().nullsLast(),
+      table.replicaId.asc().nullsLast(),
     ),
     index('idx_files_user_id_deleted_at').using(
       'btree',
-      table.userId.asc().nullsLast().op('uuid_ops'),
-      table.deletedAt.asc().nullsLast().op('timestamptz_ops'),
+      table.userId.asc().nullsLast(),
+      table.deletedAt.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],
@@ -569,8 +548,8 @@ export const statBooks = pgTable(
   (table) => [
     index('idx_stat_books_user_updated').using(
       'btree',
-      table.userId.asc().nullsLast().op('timestamptz_ops'),
-      table.updatedAt.asc().nullsLast().op('uuid_ops'),
+      table.userId.asc().nullsLast(),
+      table.updatedAt.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],
@@ -644,8 +623,8 @@ export const statArchives = pgTable(
   (table) => [
     index('idx_stat_archives_user_to').using(
       'btree',
-      table.userId.asc().nullsLast().op('timestamptz_ops'),
-      table.updatedTo.asc().nullsLast().op('uuid_ops'),
+      table.userId.asc().nullsLast(),
+      table.updatedTo.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],
@@ -682,8 +661,8 @@ export const statPages = pgTable(
   (table) => [
     index('idx_stat_pages_user_updated').using(
       'btree',
-      table.userId.asc().nullsLast().op('uuid_ops'),
-      table.updatedAt.asc().nullsLast().op('uuid_ops'),
+      table.userId.asc().nullsLast(),
+      table.updatedAt.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],
@@ -728,9 +707,9 @@ export const replicas = pgTable(
   (table) => [
     index('idx_replicas_pull_cursor').using(
       'btree',
-      table.userId.asc().nullsLast().op('text_ops'),
-      table.kind.asc().nullsLast().op('uuid_ops'),
-      table.updatedAtTs.asc().nullsLast().op('uuid_ops'),
+      table.userId.asc().nullsLast(),
+      table.kind.asc().nullsLast(),
+      table.updatedAtTs.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],
@@ -756,6 +735,56 @@ export const replicas = pgTable(
   ],
 );
 
+export const vocabulary = pgTable(
+  'vocabulary',
+  {
+    userId: uuid('user_id').notNull(),
+    id: text().notNull(),
+    lang: text().notNull(),
+    wordKey: text('word_key').notNull(),
+    word: text().notNull(),
+    state: text().default('none').notNull(),
+    hint: text(),
+    occurrences: jsonb().default([]).notNull(),
+    // You can use { mode: "bigint" } if numbers are exceeding js number limitations
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    // You can use { mode: "bigint" } if numbers are exceeding js number limitations
+    modifiedAt: bigint('modified_at', { mode: 'number' }).notNull(),
+    // You can use { mode: "bigint" } if numbers are exceeding js number limitations
+    deletedAt: bigint('deleted_at', { mode: 'number' }),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_vocabulary_user_updated').using(
+      'btree',
+      table.userId.asc().nullsLast(),
+      table.updatedAt.asc().nullsLast(),
+      table.id.asc().nullsLast(),
+    ),
+    foreignKey({
+      columns: [table.userId],
+      foreignColumns: [user.id],
+      name: 'vocabulary_user_id_fkey',
+    }).onDelete('cascade'),
+    primaryKey({ columns: [table.userId, table.id], name: 'vocabulary_pkey' }),
+    pgPolicy('vocabulary_select', {
+      as: 'permissive',
+      for: 'select',
+      to: ['authenticated'],
+      using: sql`(( SELECT auth.uid() AS uid) = user_id)`,
+    }),
+    pgPolicy('vocabulary_insert', { as: 'permissive', for: 'insert', to: ['authenticated'] }),
+    pgPolicy('vocabulary_update', { as: 'permissive', for: 'update', to: ['authenticated'] }),
+    pgPolicy('vocabulary_delete', { as: 'permissive', for: 'delete', to: ['authenticated'] }),
+    check(
+      'vocabulary_state_check',
+      sql`state = ANY (ARRAY['none'::text, 'learning'::text, 'mastered'::text])`,
+    ),
+  ],
+);
+
 export const bookConfigs = pgTable(
   'book_configs',
   {
@@ -771,6 +800,7 @@ export const bookConfigs = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).defaultNow(),
     deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'string' }),
+    ttsPacks: jsonb('tts_packs'),
   },
   (table) => [
     foreignKey({
@@ -812,6 +842,7 @@ export const bookNotes = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).defaultNow(),
     deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'string' }),
     ink: jsonb(),
+    crosspoint: jsonb(),
   },
   (table) => [
     foreignKey({
@@ -863,12 +894,13 @@ export const books = pgTable(
     metadata: json(),
     groupUpdatedAt: timestamp('group_updated_at', { withTimezone: true, mode: 'string' }),
     pageCount: integer('page_count'),
+    originalFilename: text('original_filename'),
   },
   (table) => [
     index('idx_books_user_synced').using(
       'btree',
-      table.userId.asc().nullsLast().op('timestamptz_ops'),
-      table.syncedAt.asc().nullsLast().op('timestamptz_ops'),
+      table.userId.asc().nullsLast(),
+      table.syncedAt.asc().nullsLast(),
     ),
     foreignKey({
       columns: [table.userId],

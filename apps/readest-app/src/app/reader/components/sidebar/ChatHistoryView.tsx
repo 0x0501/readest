@@ -5,8 +5,9 @@ import dayjs from 'dayjs';
 import React, { useEffect, useState, useCallback } from 'react';
 import { LuMessageSquare, LuTrash2, LuPencil, LuCheck, LuX, LuPlus } from 'react-icons/lu';
 
+import { getDirFromUILanguage } from '@/utils/rtl';
 import { useTranslation } from '@/hooks/useTranslation';
-import { useBookDataStore } from '@/store/bookDataStore';
+import { useBookData } from '@/store/bookDataStore';
 import { useAIChatStore } from '@/store/aiChatStore';
 import { useNotebookStore } from '@/store/notebookStore';
 import type { AIConversation } from '@/services/ai/types';
@@ -19,7 +20,6 @@ interface ChatHistoryViewProps {
 const ChatHistoryView: React.FC<ChatHistoryViewProps> = ({ bookKey }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
-  const { getBookData } = useBookDataStore();
   const {
     conversations,
     isLoadingHistory,
@@ -34,7 +34,7 @@ const ChatHistoryView: React.FC<ChatHistoryViewProps> = ({ bookKey }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
 
-  const bookData = getBookData(bookKey);
+  const bookData = useBookData(bookKey);
   const bookHash = bookKey.split('-')[0] || '';
   const bookTitle = bookData?.book?.title || 'Unknown';
 
@@ -116,7 +116,10 @@ const ChatHistoryView: React.FC<ChatHistoryViewProps> = ({ bookKey }) => {
   }
 
   return (
-    <div className='relative flex h-full flex-col'>
+    <div
+      className='relative flex h-full flex-col'
+      dir={getDirFromUILanguage() === 'rtl' ? 'rtl' : 'ltr'}
+    >
       {/* Conversation list */}
       <div className='flex-1 overflow-y-auto'>
         {conversations.length === 0 ? (
@@ -187,7 +190,10 @@ const ChatHistoryView: React.FC<ChatHistoryViewProps> = ({ bookKey }) => {
                       </div>
                     ) : (
                       <>
-                        <p className='text-base-content line-clamp-1 text-sm font-medium'>
+                        <p
+                          dir='auto'
+                          className='text-base-content line-clamp-1 text-sm font-medium'
+                        >
                           {conversation.title}
                         </p>
                         <p className='text-base-content/50 text-xs'>
@@ -222,14 +228,14 @@ const ChatHistoryView: React.FC<ChatHistoryViewProps> = ({ bookKey }) => {
         )}
       </div>
 
-      {/* Floating New Chat button at bottom right.
+      {/* Floating New Chat button at bottom end.
           Use safe-area-inset-bottom so it doesn't get hidden behind the
           Android gesture pill / iOS home indicator on mobile.
           Use btn-primary colors to guarantee a visible contrast across
           both light and dark themes (previously bg-base-300 / text-base-content
           could collapse to a near-invisible solid black pill on some themes). */}
       <div
-        className='pointer-events-none absolute right-4'
+        className='pointer-events-none absolute end-4'
         style={{
           bottom: 'calc(env(safe-area-inset-bottom, 0px) + 1rem)',
         }}

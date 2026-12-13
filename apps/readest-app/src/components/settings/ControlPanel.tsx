@@ -1,4 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { MdOutlineScreenRotation } from 'react-icons/md';
+import { IoPhoneLandscapeOutline, IoPhonePortraitOutline } from 'react-icons/io5';
+import { invoke } from '@tauri-apps/api/core';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -8,11 +11,13 @@ import { useResetViewSettings } from '@/hooks/useResetSettings';
 import { useEinkMode } from '@/hooks/useEinkMode';
 import { getStyles } from '@/utils/style';
 import { getMaxInlineSize } from '@/utils/config';
+import { lockScreenOrientation } from '@/utils/bridge';
 import { saveSysSettings, saveViewSettings } from '@/helpers/settings';
-import { PageTurnStyle } from '@/types/book';
+import { ImageViewerGesture, PageTurnStyle } from '@/types/book';
 import { SettingsPanelPanelProp } from './SettingsDialog';
-import { annotationToolQuickActions } from '@/app/reader/components/annotator/AnnotationTools';
+import { getOfferedQuickActions } from '@/app/reader/components/annotator/AnnotationTools';
 import { applyPageTurnAttributes } from '@/app/reader/hooks/useCapturedTurn';
+import { resolveImageViewerGesture } from '@/app/reader/utils/iframeEventHandlers';
 import { isTauriAppPlatform } from '@/services/environment';
 import { DEFAULT_SYSTEM_SETTINGS } from '@/services/constants';
 import {
@@ -47,6 +52,9 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   const [showPaginationButtons, setShowPaginationButtons] = useState(
     viewSettings.showPaginationButtons,
   );
+  const [stablePageNumbers, setStablePageNumbers] = useState(
+    viewSettings.stablePageNumbers ?? true,
+  );
   const [isDisableClick, setIsDisableClick] = useState(viewSettings.disableClick);
   const [isDisableSwipe, setIsDisableSwipe] = useState(viewSettings.disableSwipe);
   const [disablePullDownToBookmark, setDisablePullDownToBookmark] = useState(
@@ -55,6 +63,9 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   const [fullscreenClickArea, setFullscreenClickArea] = useState(viewSettings.fullscreenClickArea);
   const [swapClickArea, setSwapClickArea] = useState(viewSettings.swapClickArea);
   const [isDisableDoubleClick, setIsDisableDoubleClick] = useState(viewSettings.disableDoubleClick);
+  const [imageViewerGesture, setImageViewerGesture] = useState(
+    resolveImageViewerGesture(viewSettings, !!bookData?.isFixedLayout),
+  );
   const [enableAnnotationQuickActions, setEnableAnnotationQuickActions] = useState(
     viewSettings.enableAnnotationQuickActions,
   );
@@ -65,6 +76,7 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
     viewSettings.keepSelectionAfterLookup,
   );
   const [copyToNotebook, setCopyToNotebook] = useState(viewSettings.copyToNotebook);
+  const [copyWithCitation, setCopyWithCitation] = useState(viewSettings.copyWithCitation);
   const [showToolbarCustomizer, setShowToolbarCustomizer] = useState(false);
   const [showKeyboardShortcuts, setShowKeyboardShortcuts] = useState(false);
   const [animated, setAnimated] = useState(viewSettings.animated);
@@ -78,13 +90,52 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   // "Auto Full Refresh" row is only offered when true, so it never appears on
   // panels (or phones) where the deep refresh silently does nothing.
   const einkRefreshSupported = useEinkRefreshSupported();
+  const [alwaysShowStatusBar, setAlwaysShowStatusBar] = useState(settings.alwaysShowStatusBar);
   const [autoScreenBrightness, setAutoScreenBrightness] = useState(settings.autoScreenBrightness);
   const [swipeBrightnessGesture, setSwipeBrightnessGesture] = useState(
     settings.swipeBrightnessGesture,
   );
+  const [screenOrientation, setScreenOrientation] = useState(viewSettings.screenOrientation);
   const [screenWakeLock, setScreenWakeLock] = useState(settings.screenWakeLock);
   const [autohideCursor, setAutohideCursor] = useState(settings.autohideCursor);
   const [gamepadEnabled, setGamepadEnabled] = useState(settings.gamepadEnabled);
+  const [explorerThumbnails, setExplorerThumbnails] = useState(false);
+  const [explorerThumbnailsBusy, setExplorerThumbnailsBusy] = useState(true);
+  const [explorerThumbnailsError, setExplorerThumbnailsError] = useState(false);
+
+  useEffect(() => {
+    if (!appService?.isWindowsApp) return;
+    let cancelled = false;
+    invoke<boolean>('get_explorer_thumbnails_enabled')
+      .then((enabled) => {
+        if (!cancelled) {
+          setExplorerThumbnails(enabled);
+          setExplorerThumbnailsBusy(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setExplorerThumbnailsError(true);
+          setExplorerThumbnailsBusy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [appService?.isWindowsApp]);
+
+  const toggleExplorerThumbnails = async () => {
+    setExplorerThumbnailsBusy(true);
+    setExplorerThumbnailsError(false);
+    try {
+      await invoke('set_explorer_thumbnails_enabled', { enabled: !explorerThumbnails });
+      setExplorerThumbnails(!explorerThumbnails);
+    } catch {
+      setExplorerThumbnailsError(true);
+    } finally {
+      setExplorerThumbnailsBusy(false);
+    }
+  };
   const [reverseWheelPaging, setReverseWheelPaging] = useState(settings.reverseWheelPaging);
   const [hideBookshelfPageButtons, setHideBookshelfPageButtons] = useState(
     settings.hideBookshelfPageButtons,
@@ -108,7 +159,11 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
           { value: 'curl', label: _('Page Curl') },
         ]
       : []),
+    // Only the captured and native turns draw the flip.
+    ...(isTauriAppPlatform() ? [{ value: 'flip', label: _('Page Flip') }] : []),
   ];
+  // On the web a synced flip turns as a curl.
+  const shownTurnStyle = pageTurnStyle === 'flip' && !isTauriAppPlatform() ? 'curl' : pageTurnStyle;
 
   const einkAutoRefreshIntervalOptions = [
     { value: '0', label: _('Off') },
@@ -135,6 +190,7 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
       scrollingOverlap: setScrollingOverlap,
       hideScrollbar: setHideScrollbar,
       showPaginationButtons: setShowPaginationButtons,
+      stablePageNumbers: setStablePageNumbers,
       disableClick: setIsDisableClick,
       disableSwipe: setIsDisableSwipe,
       disablePullDownToBookmark: setDisablePullDownToBookmark,
@@ -149,6 +205,7 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
       enableAnnotationQuickActions: setEnableAnnotationQuickActions,
       keepSelectionAfterLookup: setKeepSelectionAfterLookup,
       copyToNotebook: setCopyToNotebook,
+      copyWithCitation: setCopyWithCitation,
     });
     saveViewSettings(
       envConfig,
@@ -228,6 +285,12 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   }, [showPaginationButtons]);
 
   useEffect(() => {
+    if (stablePageNumbers === (viewSettings.stablePageNumbers ?? true)) return;
+    saveViewSettings(envConfig, bookKey, 'stablePageNumbers', stablePageNumbers, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stablePageNumbers]);
+
+  useEffect(() => {
     saveViewSettings(envConfig, bookKey, 'disableClick', isDisableClick, false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDisableClick]);
@@ -278,15 +341,19 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
 
   useEffect(() => {
     saveViewSettings(envConfig, bookKey, 'animated', animated, false, false);
-    if (animated) {
-      getView(bookKey)?.renderer.setAttribute('animated', '');
-    } else {
-      getView(bookKey)?.renderer.removeAttribute('animated');
-    }
     // Mesh-curl eligibility depends on `animated`.
     applyTurnAttributes();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [animated]);
+
+  useEffect(() => {
+    if (animated && !isEink) {
+      getView(bookKey)?.renderer.setAttribute('animated', '');
+    } else {
+      getView(bookKey)?.renderer.removeAttribute('animated');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [animated, isEink]);
 
   useEffect(() => {
     saveViewSettings(envConfig, bookKey, 'pageTurnStyle', pageTurnStyle, false, false);
@@ -295,7 +362,13 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   }, [pageTurnStyle]);
 
   useEffect(() => {
-    saveViewSettings(envConfig, bookKey, 'isEink', isEink);
+    const saveEink = async () => {
+      await saveViewSettings(envConfig, bookKey, 'isEink', isEink);
+      // Captured turns are off in e-ink mode. A global save reaches this book
+      // after the ones before it, so refresh once the save is done.
+      applyTurnAttributes();
+    };
+    saveEink();
     if (isEink) {
       getView(bookKey)?.renderer.setAttribute('eink', '');
     } else {
@@ -324,6 +397,12 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
   }, [einkAutoRefreshInterval]);
 
   useEffect(() => {
+    if (alwaysShowStatusBar === settings.alwaysShowStatusBar) return;
+    saveSysSettings(envConfig, 'alwaysShowStatusBar', alwaysShowStatusBar);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [alwaysShowStatusBar]);
+
+  useEffect(() => {
     if (autoScreenBrightness === settings.autoScreenBrightness) return;
     saveSysSettings(envConfig, 'autoScreenBrightness', autoScreenBrightness);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -334,6 +413,14 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
     saveSysSettings(envConfig, 'swipeBrightnessGesture', swipeBrightnessGesture);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [swipeBrightnessGesture]);
+
+  useEffect(() => {
+    saveViewSettings(envConfig, bookKey, 'screenOrientation', screenOrientation, false, false);
+    if (appService?.isMobileApp) {
+      lockScreenOrientation({ orientation: screenOrientation });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screenOrientation]);
 
   useEffect(() => {
     if (screenWakeLock === settings.screenWakeLock) return;
@@ -403,6 +490,11 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [copyToNotebook]);
 
+  useEffect(() => {
+    saveViewSettings(envConfig, bookKey, 'copyWithCitation', copyWithCitation, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [copyWithCitation]);
+
   const toggleAutoCheckUpdates = () => {
     const newValue = !isAutoCheckUpdates;
     saveSysSettings(envConfig, 'autoCheckUpdates', newValue);
@@ -421,13 +513,20 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
         value: '',
         label: _('None'),
       },
-      ...annotationToolQuickActions
+      ...getOfferedQuickActions()
         .filter((button) => button.type !== 'share' || canShare)
         .map((button) => ({
           value: button.type,
           label: _(button.label),
         })),
     ];
+  };
+
+  // Set for this book only: comics and novels want different gestures (#7145).
+  const handleSelectImageViewerGesture = (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const gesture = event.target.value as ImageViewerGesture;
+    setImageViewerGesture(gesture);
+    saveViewSettings(envConfig, bookKey, 'imageViewerGesture', gesture, false, false);
   };
 
   const handleSelectAnnotationQuickAction = (event: React.ChangeEvent<HTMLSelectElement>) => {
@@ -517,11 +616,34 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
           onChange={() => setIsDisableDoubleClick(!isDisableDoubleClick)}
           data-setting-id='settings.control.disableDoubleClick'
         />
+        {bookData && (
+          <SettingsRow
+            label={_('Open Images')}
+            data-setting-id='settings.control.imageViewerGesture'
+          >
+            <SettingsSelect
+              value={imageViewerGesture}
+              onChange={handleSelectImageViewerGesture}
+              ariaLabel={_('Open Images')}
+              options={[
+                { value: 'tap', label: appService?.isMobileApp ? _('Tap') : _('Click') },
+                { value: 'longPress', label: _('Long Press') },
+              ]}
+            />
+          </SettingsRow>
+        )}
         <SettingsSwitchRow
           label={_('Show Page Navigation Buttons')}
           checked={showPaginationButtons}
           onChange={() => setShowPaginationButtons(!showPaginationButtons)}
           data-setting-id='settings.control.showPaginationButtons'
+        />
+        <SettingsSwitchRow
+          label={_('Stable Page Numbers')}
+          description={_('Turn off to count pages by the screens of this device')}
+          checked={stablePageNumbers}
+          onChange={() => setStablePageNumbers(!stablePageNumbers)}
+          data-setting-id='settings.control.stablePageNumbers'
         />
       </BoxedList>
 
@@ -579,6 +701,12 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
           onChange={() => setCopyToNotebook(!copyToNotebook)}
           data-setting-id='settings.control.copyToNotebook'
         />
+        <SettingsSwitchRow
+          label={_('Copy with Citation')}
+          checked={copyWithCitation}
+          onChange={() => setCopyWithCitation(!copyWithCitation)}
+          data-setting-id='settings.control.copyWithCitation'
+        />
         <NavigationRow
           title={_('Customize Toolbar')}
           onClick={() => setShowToolbarCustomizer(true)}
@@ -589,20 +717,21 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
       <BoxedList title={_('Animation')} data-setting-id='settings.control.pagingAnimation'>
         <SettingsSwitchRow
           label={_('Paging Animation')}
-          checked={animated}
+          checked={animated && !isEink}
           onChange={() => setAnimated(!animated)}
+          disabled={isEink}
         />
         <SettingsRow label={_('Animation Style')} data-setting-id='settings.control.pageTurnStyle'>
           <SettingsSelect
             // A synced slide/curl setting from another device still reads as
             // push here when this engine cannot animate it.
             value={
-              turnStyleOptions.some((opt) => opt.value === pageTurnStyle) ? pageTurnStyle : 'push'
+              turnStyleOptions.some((opt) => opt.value === shownTurnStyle) ? shownTurnStyle : 'push'
             }
             onChange={(e) => setPageTurnStyle(e.target.value as PageTurnStyle)}
             ariaLabel={_('Animation Style')}
             options={turnStyleOptions}
-            disabled={!animated}
+            disabled={!animated || isEink}
           />
         </SettingsRow>
       </BoxedList>
@@ -645,6 +774,44 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
           onChange={() => setHideBookshelfPageButtons(!hideBookshelfPageButtons)}
           data-setting-id='settings.control.hideBookshelfPageButtons'
         />
+        {appService?.hasOrientationLock && (
+          <SettingsRow label={_('Orientation')}>
+            <div className='flex gap-4'>
+              <div className='lg:tooltip lg:tooltip-bottom' data-tip={_('Auto')}>
+                <button
+                  className={`btn btn-ghost btn-circle btn-sm ${screenOrientation === 'auto' ? 'btn-active bg-base-300 eink-bordered' : ''}`}
+                  onClick={() => setScreenOrientation('auto')}
+                >
+                  <MdOutlineScreenRotation />
+                </button>
+              </div>
+              <div className='lg:tooltip lg:tooltip-bottom' data-tip={_('Portrait')}>
+                <button
+                  className={`btn btn-ghost btn-circle btn-sm ${screenOrientation === 'portrait' ? 'btn-active bg-base-300 eink-bordered' : ''}`}
+                  onClick={() => setScreenOrientation('portrait')}
+                >
+                  <IoPhonePortraitOutline />
+                </button>
+              </div>
+              <div className='lg:tooltip lg:tooltip-bottom' data-tip={_('Landscape')}>
+                <button
+                  className={`btn btn-ghost btn-circle btn-sm ${screenOrientation === 'landscape' ? 'btn-active bg-base-300 eink-bordered' : ''}`}
+                  onClick={() => setScreenOrientation('landscape')}
+                >
+                  <IoPhoneLandscapeOutline />
+                </button>
+              </div>
+            </div>
+          </SettingsRow>
+        )}
+        {appService?.isMobileApp && (
+          <SettingsSwitchRow
+            label={_('Always Show Status Bar')}
+            checked={alwaysShowStatusBar}
+            onChange={() => setAlwaysShowStatusBar(!alwaysShowStatusBar)}
+            data-setting-id='settings.control.alwaysShowStatusBar'
+          />
+        )}
         {appService?.isMobileApp && (
           <SettingsSwitchRow
             label={_('System Screen Brightness')}
@@ -663,7 +830,6 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
         )}
         <SettingsSwitchRow
           label={_('Keep Screen Awake')}
-          description={_('Only while reading')}
           checked={screenWakeLock}
           onChange={() => setScreenWakeLock(!screenWakeLock)}
           data-setting-id='settings.control.screenWakeLock'
@@ -671,7 +837,6 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
         {!appService?.isMobile && (
           <SettingsSwitchRow
             label={_('Auto-hide Cursor')}
-            description={_('After a moment of inactivity')}
             checked={autohideCursor}
             onChange={() => setAutohideCursor(!autohideCursor)}
             data-setting-id='settings.control.autohideCursor'
@@ -679,19 +844,37 @@ const ControlPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterRes
         )}
         <SettingsSwitchRow
           label={_('Reverse Mouse Wheel')}
-          description={_('Scroll up for the next page')}
           checked={reverseWheelPaging}
           onChange={() => setReverseWheelPaging(!reverseWheelPaging)}
           data-setting-id='settings.control.reverseWheelPaging'
         />
         <SettingsSwitchRow
           label={_('Gamepad Support')}
-          description={_('Navigate with a connected controller')}
           checked={gamepadEnabled}
           onChange={() => setGamepadEnabled(!gamepadEnabled)}
           data-setting-id='settings.control.gamepadEnabled'
         />
       </BoxedList>
+
+      {appService?.isWindowsApp && (
+        <div>
+          <BoxedList title={_('File Explorer')}>
+            <SettingsSwitchRow
+              label={_('Use Readest for File Explorer thumbnails')}
+              description={_('Existing thumbnail providers are preserved')}
+              checked={explorerThumbnails}
+              disabled={explorerThumbnailsBusy}
+              onChange={toggleExplorerThumbnails}
+              data-setting-id='settings.control.explorerThumbnails'
+            />
+          </BoxedList>
+          {explorerThumbnailsError && (
+            <p role='alert' className='text-error mt-2 ps-4 text-sm'>
+              {_('Could not update File Explorer thumbnails')}
+            </p>
+          )}
+        </div>
+      )}
 
       {appService?.hasUpdater && (
         <BoxedList title={_('Update')} data-setting-id='settings.control.checkUpdates'>

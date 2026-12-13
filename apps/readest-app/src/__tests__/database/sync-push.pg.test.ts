@@ -22,6 +22,8 @@ vi.mock('@/libs/auth/verify', () => ({
 }));
 
 const { GET, POST } = await import('@/pages/api/sync');
+const vocabulary = await import('@/pages/api/sync/vocabulary');
+const replicas = await import('@/pages/api/sync/replicas');
 
 const connectionString = process.env['DATABASE_URL']!;
 
@@ -89,6 +91,247 @@ beforeEach(async () => {
   await db.delete(schema.bookConfigs).where(eq(schema.bookConfigs.userId, userId));
   await db.delete(schema.bookNotes).where(eq(schema.bookNotes.userId, userId));
   await db.delete(schema.statPages).where(eq(schema.statPages.userId, userId));
+  await db.delete(schema.statBooks).where(eq(schema.statBooks.userId, userId));
+  await db.delete(schema.vocabulary).where(eq(schema.vocabulary.userId, userId));
+  await db.delete(schema.replicas).where(eq(schema.replicas.userId, userId));
+});
+
+it.each([
+  1000, 2000, 3000,
+])('preserves original filenames independently of the row clock (%s)', async (updatedAt) => {
+  await db.insert(schema.books).values({
+    userId,
+    bookHash: 'a',
+    title: 'A',
+    format: 'EPUB',
+    updatedAt: new Date(2000).toISOString(),
+  });
+  const result = await push({
+    books: [clientBook('a', updatedAt, { originalFilename: 'Original.epub' })],
+  });
+  expect(result.body.books[0].original_filename).toBe('Original.epub');
+  expect(Date.parse(result.body.books[0].updated_at)).toBe(Math.max(2000, updatedAt));
+  await push({ books: [clientBook('a', 4000, { originalFilename: 'Other.epub' })] });
+  expect((await bookRow('a'))?.originalFilename).toBe('Original.epub');
+});
+
+it.each([
+  { known: [1000], expected: 'server' },
+  { known: [2000], expected: 'client' },
+  { known: [1000, 2000], expected: 'client' },
+  { known: undefined, expected: 'client' },
+])('checks the base revision before accepting progress from $known', async ({
+  known,
+  expected,
+}) => {
+  await db.insert(schema.bookConfigs).values({
+    userId,
+    bookHash: 'a',
+    location: 'server',
+    updatedAt: new Date(2000).toISOString(),
+    viewSettings: '{"fontSize":16}',
+  });
+  const result = await push({
+    configs: [{ bookHash: 'a', location: 'client', updatedAt: 3000, baseUpdatedAts: known }],
+  });
+  expect(result.body.configs[0]).toMatchObject({
+    location: expected,
+    view_settings: '{"fontSize":16}',
+  });
+});
+
+it('unions TTS packs without overwriting a reading position or its timestamp', async () => {
+  const publish = (destination: string) =>
+    push({ configs: [{ bookHash: 'a', updatedAt: 0, ttsPacks: { [destination]: ['one.mp3'] } }] });
+  const seed = await publish('webdav');
+  expect(Date.parse(seed.body.configs[0].updated_at)).toBe(1);
+  await push({ configs: [{ bookHash: 'a', updatedAt: 2000, location: 'reader' }] });
+  const result = await publish('readest');
+  const row = result.body.configs[0];
+  expect(row.location).toBe('reader');
+  expect(Date.parse(row.updated_at)).toBe(2000);
+  expect(JSON.parse(row.tts_packs)).toEqual({ webdav: ['one.mp3'], readest: ['one.mp3'] });
+});
+
+it('keeps omitted note columns, clears an outdated anchor and accepts explicit nulls', async () => {
+  const anchor = { spine: 1, start_offset: 10, end_offset: 15 };
+  const ink = [{ points: [[1, 2]] }];
+  const note = { bookHash: 'a', id: 'ink', type: 'annotation', text: 'hello', createdAt: 1000 };
+  await db.insert(schema.bookNotes).values({
+    ...note,
+    userId,
+    createdAt: new Date(1000).toISOString(),
+    updatedAt: new Date(2000).toISOString(),
+    global: true,
+    ink,
+    crosspoint: anchor,
+  });
+  const edit = async (updatedAt: number, fields: object) =>
+    (await push({ notes: [{ ...note, updatedAt, ...fields }] })).body.notes[0];
+  expect(await edit(3000, { color: 'blue' })).toMatchObject({
+    global: true,
+    ink,
+    crosspoint: anchor,
+  });
+  expect(await edit(4000, { text: 'new' })).toMatchObject({ crosspoint: null, ink });
+  expect(await edit(5000, { ink: null, global: null })).toMatchObject({ ink: null, global: null });
+});
+
+it('accepts a missing anchor from a stale copy only while the text matches', async () => {
+  const anchor = { spine: 1, start_offset: 10, end_offset: 15 };
+  const note = { bookHash: 'a', id: 'clip', type: 'annotation', text: 'hello', createdAt: 1000 };
+  await db.insert(schema.bookNotes).values({
+    ...note,
+    userId,
+    createdAt: new Date(1000).toISOString(),
+    updatedAt: new Date(2000).toISOString(),
+  });
+  const edit = async (text: string) =>
+    (await push({ notes: [{ ...note, text, crosspoint: anchor, updatedAt: 1500 }] })).body.notes[0];
+  expect((await edit('different')).crosspoint).toBeNull();
+  const result = await edit('hello');
+  expect(result.crosspoint).toEqual(anchor);
+  expect(Date.parse(result.updated_at)).toBe(2000);
+});
+
+it('does not resurrect a deletion under another copy of the book', async () => {
+  await db.insert(schema.bookNotes).values({
+    userId,
+    bookHash: 'a',
+    metaHash: 'same',
+    id: 'note',
+    updatedAt: new Date(1000).toISOString(),
+    deletedAt: new Date(3000).toISOString(),
+  });
+  const note = {
+    bookHash: 'b',
+    metaHash: 'same',
+    id: 'note',
+    type: 'annotation',
+    text: 'text',
+    createdAt: 1000,
+  };
+  const stale = await push({ notes: [{ ...note, updatedAt: 2000 }] });
+  expect(stale.body.notes[0].book_hash).toBe('a');
+  expect((await push({ notes: [{ ...note, updatedAt: 4000 }] })).body.notes[0].book_hash).toBe('b');
+});
+
+it.each([
+  '',
+  '&limit=100',
+])('marks only events read before deletion and strips NUL from statistics %s', async (limit) => {
+  const stats = { book_hash: 'h1', title: 'L\u0000autre', authors: 'Liv\u0000' };
+  const page = { book_hash: 'h1', page: 1, duration: 5, total_pages: 9 };
+  expect(
+    (
+      await push({
+        statBooks: [stats],
+        statPages: [
+          { ...page, start_time: 100 },
+          { ...page, start_time: 300 },
+        ],
+      })
+    ).status,
+  ).toBe(200);
+  await db
+    .update(schema.statBooks)
+    .set({ deletedAt: new Date(200000).toISOString() })
+    .where(eq(schema.statBooks.userId, userId));
+  await push({ statBooks: [stats] });
+  const result = await pull(`type=stats&since=0${limit}`);
+  expect(result.statBooks).toMatchObject([
+    { title: 'Lautre', authors: 'Liv', deleted_at_ms: 200000 },
+  ]);
+  expect(result.statPages).toHaveLength(2);
+  expect(
+    result.statPages.find((row: { start_time: number }) => row.start_time === 100).deleted_at_ms,
+  ).toBe(200000);
+  expect(
+    result.statPages.find((row: { start_time: number }) => row.start_time === 300).deleted_at_ms,
+  ).toBeUndefined();
+});
+
+const request = (payload: unknown) =>
+  new Request('https://reader.example/api/sync', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }) as NextRequest;
+const word = (key: string) => ({
+  id: `en:${key}`,
+  lang: 'en',
+  word_key: key,
+  word: key,
+  state: 'learning',
+  hint: 'hint',
+  occurrences: [{ sentence: 'first', at: 1 }],
+  created_at: 1,
+  modified_at: 2,
+  deleted_at: null,
+});
+
+it('merges vocabulary, rejects malformed entries and pages tied timestamps without losing words', async () => {
+  const response = await vocabulary.POST(
+    request({ rows: [{ ...word('run'), user_id: 'another' }, word('a,b'), { id: 'invalid' }] }),
+  );
+  expect(await response.json()).toMatchObject({ rejected: ['invalid'] });
+  const get = async (query: string) =>
+    (
+      await vocabulary.GET(
+        new Request(`https://reader.example/api/sync/vocabulary?${query}`) as NextRequest,
+      )
+    ).json();
+  const first = (await get('limit=1')).rows[0];
+  expect(first).toMatchObject({ user_id: userId, id: 'en:a,b' });
+  const next = await get(
+    new URLSearchParams({ since_ts: first.updated_at, since_id: first.id }).toString(),
+  );
+  expect(next.rows).toMatchObject([{ id: 'en:run', updated_at: first.updated_at }]);
+  const update = {
+    ...word('run'),
+    modified_at: 1,
+    state: 'none',
+    hint: null,
+    occurrences: [{ sentence: 'second', at: 3 }],
+  };
+  const saved = await (await vocabulary.POST(request({ rows: [update, update] }))).json();
+  expect(saved.rows).toMatchObject([{ state: 'learning', hint: 'hint' }]);
+  expect(saved.rows[0].occurrences).toHaveLength(2);
+});
+
+it('keeps the rest of a vocabulary batch when a word exceeds the index limit', async () => {
+  const long = Array.from({ length: 200 }, () => crypto.randomUUID()).join('');
+  const saved = await (
+    await vocabulary.POST(request({ rows: [word(long), word('valid')] }))
+  ).json();
+  expect(saved.rejected).toEqual([`en:${long}`]);
+  expect(saved.rows).toMatchObject([{ id: 'en:valid' }]);
+});
+
+it.each([2, 1000])('preserves independent cursors for a batch with %i fonts', async (count) => {
+  const row = { userId, kind: 'settings', replicaId: 's1', updatedAtTs: '002' };
+  await db.insert(schema.replicas).values([
+    row,
+    { ...row, replicaId: 's0', updatedAtTs: '001' },
+    ...Array.from({ length: count }, (_, index) => ({
+      ...row,
+      kind: 'font',
+      replicaId: `f${index}`,
+      updatedAtTs: '001',
+    })),
+  ]);
+  const response = await replicas.POST(
+    request({
+      cursors: [
+        { kind: 'settings', since: '001' },
+        { kind: 'font', since: null },
+        { kind: 'dictionary', since: null },
+      ],
+    }),
+  );
+  const { results } = await response.json();
+  expect(results[0].rows).toMatchObject([{ replica_id: 's1' }]);
+  expect(results[1].rows).toHaveLength(count);
+  expect(results[2].rows).toEqual([]);
 });
 
 describe('POST /api/sync books', () => {

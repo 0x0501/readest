@@ -1,3 +1,4 @@
+// @vitest-environment node
 vi.mock('@/libs/auth/verify', () => ({ validateRequestUser: m.validateUserAndToken }));
 vi.mock('@/libs/db', () => ({ withDb: (fn: (db: unknown) => unknown) => fn({}) }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';

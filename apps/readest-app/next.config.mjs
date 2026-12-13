@@ -1,6 +1,7 @@
 import withSerwistInit from '@serwist/next';
 import withBundleAnalyzer from '@next/bundle-analyzer';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,11 +44,14 @@ const nextConfig = {
   },
   devIndicators: false,
   experimental: {
-    // Dev caching is on by default since Next 16.1. We deliberately do NOT
-    // enable Turbopack's build cache (turbopackFileSystemCacheForBuild, beta):
-    // a build interrupted mid-compile leaves a partial cache that the next
-    // build mishandles, fanning out workers until it exhausts RAM.
+    // Dev caching is on by default since Next 16.1. We deliberately turn OFF
+    // Turbopack's build cache, which Next 16.4 enables by default: a build
+    // interrupted mid-compile leaves a partial cache that the next build
+    // mishandles, fanning out workers until it exhausts RAM, and a warm cache
+    // can abort with a turbo-tasks panic (`get_disjoint_mut` was called with
+    // equal keys) when the import graph changes.
     turbopackFileSystemCacheForDev: true,
+    turbopackFileSystemCacheForBuild: false,
     // `middleware.ts` matches /api/*, so Next buffers a clone of every request
     // body to let both the middleware and the route handler read it. Past this
     // limit the clone is truncated and the handler sees a short body ending
@@ -84,9 +88,11 @@ const nextConfig = {
       // can't find fflate (only installed in this app's node_modules).
       fflate: path.resolve(__dirname, 'node_modules/fflate'),
       ...(appPlatform !== 'web' ? { '@readest/turso-database-wasm/webpack': false } : {}),
-      // music-metadata only parses user-picked files in the browser; its
-      // file-type dependency leaves a webpackIgnore'd `import('strtok3')` in
-      // the server bundle that the OpenNext esbuild pass cannot resolve.
+      // music-metadata only parses user-picked files in the browser, so keep
+      // it out of the server bundle. Its 12.x file-type dependency left an
+      // `import('strtok3')` there that the OpenNext esbuild pass couldn't
+      // resolve (#6699). The Notebook editor (overtype) only loads in the
+      // browser too, and would add ~44 KB gzipped to the worker.
       ...(isServer && appPlatform === 'web'
         ? {
             '@readest/turso-database-wasm/webpack': false,
@@ -97,6 +103,7 @@ const nextConfig = {
             // byte-identical copies, 1.8 MB of a Worker that never renders a PDF.
             'foliate-js/pdf.js': false,
             'music-metadata': false,
+            overtype: false,
           }
         : {}),
     };
@@ -189,6 +196,16 @@ const withPWA = pwaDisabled
   : withSerwistInit({
       swSrc: 'src/sw.ts',
       swDest: 'public/sw.js',
+      // The offline fallback in sw.ts is served from the precache only, and
+      // nothing else puts the page there. Append it to the manifest:
+      // additionalPrecacheEntries would replace the public/ files Serwist
+      // precaches by default. A new revision makes every build fetch it again.
+      manifestTransforms: [
+        async (manifest) => ({
+          manifest: [...manifest, { url: '/offline', revision: randomUUID(), size: 0 }],
+          warnings: [],
+        }),
+      ],
       cacheOnNavigation: true,
       reloadOnOnline: true,
       disable: false,

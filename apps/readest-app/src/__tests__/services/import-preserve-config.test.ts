@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Book } from '@/types/book';
 
@@ -167,6 +168,7 @@ describe('importBook config preservation (issue #5716)', () => {
       new File(['content'], 'Test Book.epub', { type: 'application/epub+zip' }),
     );
     fs.exists.mockImplementation(async (path: string) => path === bookPath);
+    fs.stats.mockResolvedValue({ size: 'content'.length });
 
     await service.importBook(`/data/Books/${bookPath}`, [], { overwrite: true });
 

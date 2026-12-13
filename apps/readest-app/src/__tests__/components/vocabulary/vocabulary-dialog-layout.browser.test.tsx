@@ -1,0 +1,187 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { page, userEvent } from 'vitest/browser';
+import VocabularyDialog, {
+  setVocabularyDialogVisible,
+} from '@/components/vocabulary/VocabularyDialog';
+import { useVocabularyStore } from '@/store/vocabularyStore';
+
+vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (s: string) => s }));
+vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ envConfig: {}, appService: null }) }));
+vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
+// The Anki link reads the account; the app always renders this inside AuthProvider.
+vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ user: null, token: null }) }));
+vi.mock('@/hooks/useQuotaStats', () => ({
+  useQuotaStats: () => ({ userProfilePlan: undefined, customizationPurchased: false }),
+}));
+await import('@/styles/globals.css');
+
+afterEach(() => {
+  cleanup();
+  document.documentElement.removeAttribute('data-eink');
+  document.documentElement.removeAttribute('dir');
+  localStorage.removeItem('i18nextLng');
+});
+
+const openWindow = async (width: number, bookTitle?: string) => {
+  await page.viewport(width, 800);
+  useVocabularyStore.setState({
+    entries: {
+      'en:spice': {
+        id: 'en:spice',
+        lang: 'en',
+        key: 'spice',
+        word: 'spice',
+        state: 'learning',
+        occurrences: bookTitle ? [{ bookTitle, sentence: 'Add some spice.', at: 2 }] : [],
+        createdAt: 1,
+        modifiedAt: 1,
+        deletedAt: null,
+      },
+    },
+    loaded: true,
+  });
+  render(<VocabularyDialog />);
+  act(() => setVocabularyDialogVisible(true));
+  return (await screen.findByRole('group', { name: 'Filter' })).closest('.modal-box')!;
+};
+
+const size = (el: Element) => {
+  const r = el.getBoundingClientRect();
+  return Math.min(r.width, r.height);
+};
+
+describe('vocabulary window layout', () => {
+  // 640-760px is where the box used to keep its fixed 760px desktop width.
+  for (const width of [390, 640, 666, 720, 1100]) {
+    it(`keeps the window inside a ${width}px screen`, async () => {
+      const rect = (await openWindow(width)).getBoundingClientRect();
+      expect(rect.left).toBeGreaterThanOrEqual(0);
+      expect(rect.right).toBeLessThanOrEqual(width);
+    });
+  }
+
+  it('gives the phone header buttons a big enough tap target', async () => {
+    await openWindow(390);
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search' }), {
+      target: { value: 'sp' },
+    });
+    expect(size(screen.getByRole('button', { name: 'Clear' }))).toBeGreaterThanOrEqual(32);
+    fireEvent.click(screen.getByRole('button', { name: 'spice' }));
+    // Back navigates away and Delete isn't undoable: 44px (DESIGN.md hit targets).
+    for (const name of ['Back', 'Look up', 'Delete']) {
+      expect(size(screen.getByRole('button', { name })), name).toBeGreaterThanOrEqual(44);
+    }
+  });
+
+  it('keeps the word list visible when a source book has a long unbroken title', async () => {
+    await openWindow(800, 'Academialacabrada'.repeat(15));
+    const list = screen.getByRole('list', { name: 'Words' });
+    const width = list.getBoundingClientRect().width;
+    fireEvent.click(screen.getByRole('button', { name: 'spice' }));
+    expect(list.getBoundingClientRect().width).toBeCloseTo(width, 0);
+  });
+
+  // An Arabic date is written with right-to-left marks between its numbers. In one
+  // run with an English title it was split around it: "2026/12/Wonder One · 10".
+  it('keeps the book and the date apart in an Arabic UI', async () => {
+    document.documentElement.dir = 'rtl';
+    localStorage.setItem('i18nextLng', 'ar');
+    await openWindow(1100, 'Wonder One');
+    const sourceLines = () =>
+      screen.getAllByText(
+        (_, el) => el!.tagName === 'SPAN' && /^Wonder One · /.test(el!.textContent!),
+      );
+    // Which side of the dot each letter and digit of the line is on.
+    const sides = (line: HTMLElement) => {
+      const lefts: { ch: string; left: number }[] = [];
+      const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode as Text;
+        for (let i = 0; i < node.length; i++) {
+          if (!/[\w·]/.test(node.data[i]!)) continue;
+          const range = document.createRange();
+          range.setStart(node, i);
+          range.setEnd(node, i + 1);
+          lefts.push({ ch: node.data[i]!, left: range.getBoundingClientRect().left });
+        }
+      }
+      const dot = lefts.findIndex(({ ch }) => ch === '·');
+      const side = ({ left }: { left: number }) => (left < lefts[dot]!.left ? 'left' : 'right');
+      return { book: lefts.slice(0, dot).map(side), date: lefts.slice(dot + 1).map(side) };
+    };
+
+    fireEvent.click(screen.getByRole('button', { name: /^spice/ }));
+    // The list's row and the sentence's source.
+    expect(sourceLines()).toHaveLength(2);
+    for (const line of sourceLines()) {
+      const { book, date } = sides(line);
+      expect(new Set(book)).toEqual(new Set(['left']));
+      expect(new Set(date)).toEqual(new Set(['right']));
+    }
+  });
+
+  for (const rtl of [false, true]) {
+    it(`moves through the language tabs with the arrow keys, RTL ${rtl}`, async () => {
+      if (rtl) document.documentElement.dir = 'rtl';
+      await page.viewport(390, 800);
+      const word = (lang: string, key: string) => ({
+        id: `${lang}:${key}`,
+        lang,
+        key,
+        word: key,
+        state: 'none' as const,
+        occurrences: [],
+        createdAt: 1,
+        modifiedAt: 1,
+        deletedAt: null,
+      });
+      useVocabularyStore.setState({
+        entries: { 'en:spice': word('en', 'spice'), 'de:haus': word('de', 'haus') },
+        loaded: true,
+      });
+      render(<VocabularyDialog />);
+      act(() => setVocabularyDialogVisible(true));
+      const group = await screen.findByRole('group', { name: 'Language' });
+      const tabs = within(group).getAllByRole('button');
+      expect(tabs.map((t) => t.textContent)).toEqual(['All2', 'English1', 'German1']);
+      const [next, back] = rtl ? ['{ArrowLeft}', '{ArrowRight}'] : ['{ArrowRight}', '{ArrowLeft}'];
+      tabs[0]!.focus();
+      await userEvent.keyboard(next);
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(tabs[1]!.getAttribute('aria-pressed')).toBe('true');
+      await userEvent.keyboard(next);
+      await userEvent.keyboard(next);
+      // The last tab stays put.
+      expect(document.activeElement).toBe(tabs[2]);
+      expect(tabs[2]!.getAttribute('aria-pressed')).toBe('true');
+      await userEvent.keyboard(back);
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(tabs[1]!.getAttribute('aria-pressed')).toBe('true');
+    });
+  }
+
+  for (const eink of [false, true]) {
+    it(`shows keyboard focus on the search field and book chip, e-ink ${eink}`, async () => {
+      document.documentElement.dataset['eink'] = String(eink);
+      await openWindow(390);
+      const search = screen.getByRole('searchbox', { name: 'Search' });
+      const book = screen.getByRole('combobox', { name: 'Book' });
+      const look = (el: HTMLElement) => {
+        const s = getComputedStyle(el.parentElement!);
+        return `${s.boxShadow}|${s.backgroundColor}|${s.outlineStyle}`;
+      };
+      const idle = [look(search), look(book)];
+      search.focus();
+      await userEvent.keyboard('{Tab}');
+      // Tab from the search field reaches the book chip after the chips.
+      while (document.activeElement !== book) await userEvent.keyboard('{Tab}');
+      expect(look(book)).not.toBe(idle[1]);
+      await userEvent.keyboard('{Shift>}{Tab}{/Shift}');
+      while (document.activeElement !== search) {
+        await userEvent.keyboard('{Shift>}{Tab}{/Shift}');
+      }
+      expect(look(search)).not.toBe(idle[0]);
+    });
+  }
+});

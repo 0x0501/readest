@@ -111,7 +111,19 @@ export type BookMetadata = {
   absMediaType?: 'podcast' | 'ebook';
   absEpisodeCount?: number;
   absDuration?: number;
+  // The partial MD5 of an ABS ebook's file, which KOReader uses as the
+  // book's id; the hash comes from the abs:// path instead (#7088).
+  absFileHash?: string;
+  // The file name KOSync's File Name checksum hashes for this book, set in
+  // Sync Info to match the other reader's file. Overrides the File Name
+  // Format, and syncs here so every Readest device sends the same name (#7864).
+  kosyncFilename?: string;
 };
+
+export type BookMediaSource =
+  | { blob: Blob }
+  | { path: string; start: number; end: number }
+  | { path: string; entry: string };
 
 export interface BookDoc {
   metadata: BookMetadata;
@@ -143,6 +155,12 @@ export interface BookDoc {
   // manifest items.
   loadText?(href: string): Promise<string | null>;
   loadBlob?(href: string): Promise<Blob>;
+  // Bytes of a file in the container, 0 when it has none by that name.
+  getSize?(href: string): number;
+  // Play media in place: a lazy slice, its byte window [start, end) on disk,
+  // or a compressed ZIP entry's raw name for Linux native playout. Null when
+  // the platform cannot play the entry directly.
+  getMediaSource?(href: string, type: string): Promise<BookMediaSource | null>;
   // EPUB 3 `media:*` package metadata, used to name the narrator.
   media?: { narrator?: string; duration?: number };
 }
@@ -158,6 +176,9 @@ export const EXTS: Record<BookFormat, string> = {
   FBZ: 'fbz',
   TXT: 'txt',
   MD: 'md',
+  // Kept as a .zip, a TextPack included: the loader tells it from a comic or an
+  // EPUB by what the zip holds, not by its name.
+  TEXTBUNDLE: 'zip',
   HTML: 'html',
   // ABS books stream from the server and never have a real on-disk file, so
   // this extension is never used to write or look up a file. It exists only
@@ -179,6 +200,8 @@ export const MIMETYPES: Record<BookFormat, string[]> = {
   FBZ: ['application/x-zip-compressed-fb2', 'application/zip'],
   TXT: ['text/plain'],
   MD: ['text/markdown', 'text/x-markdown'],
+  // Listed after CBZ, so an application/zip download still saves as a comic.
+  TEXTBUNDLE: ['application/zip'],
   HTML: ['text/html'],
   // Never matched against a real download; see the EXTS.ABS comment above.
   ABS: ['application/vnd.audiobookshelf'],
@@ -276,6 +299,86 @@ async function openZipEntries(file: File): Promise<Entry[]> {
   const reader = new ZipReader(new BlobReader(file));
   return reader.getEntries();
 }
+
+const COMIC_IMAGE_EXTS = [
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.bmp',
+  '.webp',
+  '.svg',
+  '.jxl',
+  '.avif',
+];
+
+// A plain .zip of images is a comic without the .cbz name (issue #7038).
+// Directories, macOS resource forks, dotfiles and ComicInfo.xml don't count.
+const isImageArchive = (entries: { filename: string; directory?: boolean }[]) => {
+  const files = entries
+    .filter((e) => !e.directory && !e.filename.startsWith('__MACOSX/'))
+    .map((e) => e.filename.split('/').pop()!.toLowerCase())
+    .filter((name) => name && !name.startsWith('.') && name !== 'comicinfo.xml');
+  return (
+    files.length > 0 && files.every((name) => COMIC_IMAGE_EXTS.some((ext) => name.endsWith(ext)))
+  );
+};
+
+// The Markdown text of a zip that holds one document with its images: the
+// `text.md` of a TextPack (a zipped TextBundle, textbundle.org), or the only
+// Markdown file of any other zip (issue #8341). An EPUB never qualifies.
+const findBundleText = (entries: Entry[]): Entry | null => {
+  if (entries.some((e) => e.filename.toLowerCase() === 'meta-inf/container.xml')) return null;
+  const markdown = entries.filter(
+    (e) =>
+      !e.directory && !e.filename.startsWith('__MACOSX/') && /\.(?:md|markdown)$/i.test(e.filename),
+  );
+  if (markdown.length === 1) return markdown[0]!;
+  const text = markdown.filter((e) => /(?:^|\/)text\.(?:md|markdown)$/i.test(e.filename));
+  return text.length === 1 ? text[0]! : null;
+};
+
+// The zip entry an image path in the text points to, relative to the text
+// file. Markdown percent-encodes the path; a URL with a scheme is not ours.
+const resolveBundlePath = (textPath: string, src: string): string | null => {
+  if (!src || /^(?:[a-z][a-z\d+.-]*:|#)/i.test(src)) return null;
+  try {
+    const base = textPath.split('/').map(encodeURIComponent).join('/');
+    return decodeURIComponent(new URL(src, `https://bundle.invalid/${base}`).pathname.slice(1));
+  } catch {
+    return null;
+  }
+};
+
+// zip.js reads a name without the UTF-8 flag as CP437, but such a name is in
+// the writer's code page (GBK from Chinese Windows, CP866 from Russian) or in
+// UTF-8 (macOS), and the text links it in UTF-8. Finds the entry an image link
+// points to when both the text's name and the image's are read in one of the
+// encodings a browser can decode.
+const LEGACY_NAME_ENCODINGS = ['utf-8', 'gbk', 'big5', 'shift_jis', 'euc-kr', 'ibm866'];
+const makeLegacyNameFinder = (entries: Entry[], text: Entry) => {
+  const readings = LEGACY_NAME_ENCODINGS.map((encoding) => {
+    const decoder = new TextDecoder(encoding, { fatal: true });
+    const read = (entry: Entry) => {
+      if (entry.filenameUTF8) return entry.filename;
+      try {
+        return decoder.decode(entry.rawFilename);
+      } catch {
+        return entry.filename;
+      }
+    };
+    return { read, names: undefined as Map<string, string> | undefined };
+  });
+  return (src: string): string | null => {
+    for (const reading of readings) {
+      const path = resolveBundlePath(reading.read(text), src);
+      reading.names ??= new Map(entries.map((entry) => [reading.read(entry), entry.filename]));
+      const name = path && reading.names.get(path);
+      if (name) return name;
+    }
+    return null;
+  };
+};
 
 export class DocumentLoader {
   private file: File;
@@ -399,6 +502,36 @@ export class DocumentLoader {
       !entry.directory ? entry.getData(new BlobWriter(type!)) : null,
     );
 
+    // A stored entry's data follows its local header, whose name and extra
+    // field lengths can differ from the central directory's copy.
+    const getMediaSource = async (name: string, type: string): Promise<BookMediaSource | null> => {
+      const entry = getEntry(name);
+      if (!entry || entry.directory || entry.encrypted) return null;
+      if (entry.compressionMethod !== 0) {
+        // Linux playout reads a deflated entry directly from the EPUB. Keep its
+        // actual ZIP name (including case, spaces and '#'), not a media URL.
+        if (
+          entry.compressionMethod === 8 &&
+          process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri' &&
+          getOSPlatform() === 'linux' &&
+          this.nativeFilePath?.startsWith('/')
+        ) {
+          return { path: this.nativeFilePath, entry: entry.filename };
+        }
+        return null;
+      }
+      const header = new DataView(
+        await this.file.slice(entry.offset, entry.offset + 30).arrayBuffer(),
+      );
+      if (header.byteLength < 30 || header.getUint32(0, true) !== 0x04034b50) return null;
+      const start = entry.offset + 30 + header.getUint16(26, true) + header.getUint16(28, true);
+      const end = start + entry.uncompressedSize;
+      // A plain File slices lazily; NativeFile and RemoteFile read the slice
+      // into memory, so for them the app plays the entry from disk.
+      if (!('open' in this.file)) return { blob: this.file.slice(start, end, type) };
+      return this.nativeFilePath ? { path: this.nativeFilePath, start, end } : null;
+    };
+
     // Prefetch fast-path: foliate-js's EPUB.init() reads container.xml,
     // the OPF, the EPUB3 nav and (if present) the NCX via this very
     // `loadText`. On Tauri we already have those bytes in memory from
@@ -456,7 +589,15 @@ export class DocumentLoader {
       ? (name: string) => sizesOverride.get(name) ?? getEntry(name)?.uncompressedSize ?? 0
       : (name: string) => getEntry(name)?.uncompressedSize ?? 0;
 
-    return { entries, loadText, loadBlob, getSize, getComment, sha1: undefined };
+    return {
+      entries,
+      loadText,
+      loadBlob,
+      getMediaSource,
+      getSize,
+      getComment,
+      sha1: undefined,
+    };
   }
 
   /**
@@ -577,8 +718,9 @@ export class DocumentLoader {
         }
         const loader = await this.makeZipLoader(entriesPromise, prefetch);
         const { entries } = loader;
+        const bundleText = findBundleText(entries);
 
-        if (this.isCBZ()) {
+        if (this.isCBZ() || (!this.isFBZ() && isImageArchive(entries))) {
           const { makeComicBook } = await import('foliate-js/comic-book.js');
           if (this.widePages) {
             const { measureWidePages, trackWidePages } = await import('@/utils/spread');
@@ -599,9 +741,29 @@ export class DocumentLoader {
           const { makeFB2 } = await import('foliate-js/fb2.js');
           book = await makeFB2(blob);
           format = 'FBZ';
+        } else if (bundleText) {
+          // Rendered like a .md, each section's images read from the zip as it
+          // loads. A TextPack's text is always text.md, so the zip names the book.
+          const text = (await loader.loadText(bundleText.filename)) ?? '';
+          const name = this.filename.replace(/\.(?:zip|textpack)$/i, '');
+          const { makeMarkdownBook } = await import('@/utils/md');
+          const findLegacyName = makeLegacyNameFinder(entries, bundleText);
+          const load = async (path: string | null) => {
+            const type = path?.toLowerCase().endsWith('.svg') ? 'image/svg+xml' : undefined;
+            return path ? ((await loader.loadBlob(path, type)) as Blob | null) : null;
+          };
+          book = await makeMarkdownBook(
+            new File([text], `${name}.md`),
+            async (src) =>
+              (await load(resolveBundlePath(bundleText.filename, src))) ??
+              (await load(findLegacyName(src))),
+          );
+          format = 'TEXTBUNDLE';
         } else {
           const { EPUB } = await import('foliate-js/epub.js');
-          book = await new EPUB(loader).init();
+          book = Object.assign(await new EPUB(loader).init(), {
+            getMediaSource: loader.getMediaSource,
+          });
           format = 'EPUB';
         }
       } else if (await this.isPDF()) {

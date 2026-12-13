@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Image from 'next/image';
 import { invoke } from '@tauri-apps/api/core';
 import { useEnv } from '@/context/EnvContext';
@@ -27,6 +27,9 @@ export const AboutWindow = () => {
   const { appService } = useEnv();
   const [browserInfo, setBrowserInfo] = useState('');
   const [isOpen, setIsOpen] = useState(false);
+  // Closing the dialog abandons a running check: only the latest check may
+  // change the status.
+  const checkIdRef = useRef(0);
 
   useEffect(() => {
     setBrowserInfo(parseWebViewInfo(appService));
@@ -68,6 +71,7 @@ export const AboutWindow = () => {
   }, []);
 
   const handleClose = () => {
+    checkIdRef.current++;
     setIsOpen(false);
   };
 

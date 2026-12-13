@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -34,6 +35,7 @@ vi.mock('@/store/readerStore', () => {
 vi.mock('@/store/readerProgressStore', () => ({
   useBookProgress: () => null,
   getBookProgress: () => null,
+  usePagePreview: () => null,
 }));
 vi.mock('@/store/bookDataStore', () => {
   const state = { getBookData: () => ({ isFixedLayout: false }) };

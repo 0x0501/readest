@@ -51,6 +51,10 @@ vi.mock('@/libs/auth/client', () => ({
 }));
 vi.mock('@/services/runtimeConfig', () => ({ getRuntimeConfig: () => runtimeConfig.value }));
 vi.mock('@/services/environment', () => ({ isWebAppPlatform: () => webPlatform.value }));
+vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ appService: null }) }));
+vi.mock('@/store/readerStore', () => ({
+  useReaderStore: { getState: () => ({ viewStates: {} }) },
+}));
 // The real widget injects Cloudflare's script; only its presence matters here.
 vi.mock('@marsidev/react-turnstile', () => ({
   Turnstile: ({ siteKey }: { siteKey: string }) => (

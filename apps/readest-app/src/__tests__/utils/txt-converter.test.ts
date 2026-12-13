@@ -192,6 +192,53 @@ describe('TxtToEpubConverter', () => {
     expect(segments).toEqual(['Segment A', 'Segment B']);
   });
 
+  // #7435: a header of links can run past the first 8192 characters.
+  const linkHeader = Array.from(
+    { length: 200 },
+    (_, i) => `![https://i.example.com/a${i}/cover.png](chapter-${i}.png)`,
+  ).join('\n');
+  const chineseBody =
+    '\n\n第一回 甄士隐梦幻识通灵\n此开卷第一回也。作者自云：因曾历过一番梦幻之后，故将真事隐去。\n';
+
+  it('convert should detect the language past a header of links (#7435)', async () => {
+    const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI;
+    const languages: string[] = [];
+    converter.createEpub = async () => new Blob();
+    converter.probeChapterCount = () => 2;
+    converter.extractChapters = (_, metadata) => {
+      languages.push(metadata.language);
+      return [{ title: 'A', content: 'a', isVolume: false }];
+    };
+
+    expect(linkHeader.length).toBeGreaterThan(8192);
+    await converter.convert({ file: new File([linkHeader + chineseBody], 'book.txt') });
+
+    expect(languages[0]).toBe('zh');
+  });
+
+  it('convert large file should detect the language past a header of links (#7435)', async () => {
+    const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI;
+    const languages: string[] = [];
+    const backingBlob = new Blob([linkHeader + chineseBody]);
+    const largeFile = {
+      name: 'large.txt',
+      size: 9 * 1024 * 1024,
+      slice: (start?: number, end?: number) => backingBlob.slice(start, end),
+      stream: () => backingBlob.stream(),
+    } as unknown as File;
+    converter.detectEncodingFromFile = async () => 'utf-8';
+    converter.createEpub = async () => new Blob();
+    converter.probeChapterCountFromFileBySegments = async () => 2;
+    converter.extractChaptersFromFileBySegments = async (_, __, metadata) => {
+      languages.push(metadata.language);
+      return [{ title: 'A', content: 'a', isVolume: false }];
+    };
+
+    await converter.convert({ file: largeFile });
+
+    expect(languages[0]).toBe('zh');
+  });
+
   it('convert should use chunked path for large files without calling file.arrayBuffer', async () => {
     const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI;
     const calls: number[] = [];
@@ -344,6 +391,55 @@ describe('TxtToEpubConverter', () => {
     await iterator.return(undefined);
     expect(cancelled).toBe(true);
   });
+});
+
+describe('UTF-16 text with a byte order mark', () => {
+  // Windows Notepad's "Unicode" encodings: a BOM, then two bytes per character.
+  const encodeUtf16 = (text: string, bigEndian: boolean) => {
+    const bytes = new Uint8Array(2 + text.length * 2);
+    const view = new DataView(bytes.buffer);
+    view.setUint16(0, 0xfeff, !bigEndian);
+    for (let i = 0; i < text.length; i++) {
+      view.setUint16(2 + i * 2, text.charCodeAt(i), !bigEndian);
+    }
+    return bytes;
+  };
+  // Plain English text: once the BOM is skipped, every byte is valid UTF-8.
+  const text = Array.from(
+    { length: 20 },
+    (_, i) => `Chapter ${i + 1}\n\nIt was a bright cold day in April.\n\n`,
+  ).join('');
+
+  for (const [encoding, bigEndian] of [
+    ['utf-16le', false],
+    ['utf-16be', true],
+  ] as const) {
+    it(`detects ${encoding} from its BOM`, async () => {
+      const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI;
+      const bytes = encodeUtf16(text, bigEndian);
+
+      expect(converter.detectEncoding(bytes.buffer)).toBe(encoding);
+      expect(await converter.detectEncodingFromFile(new File([bytes], 'book.txt'))).toBe(encoding);
+    });
+
+    it(`converts ${encoding} text into the same chapters as UTF-8`, async () => {
+      const convert = async (bytes: BlobPart) => {
+        const converter = new TxtToEpubConverter() as unknown as TxtConverterFlowPrivateAPI;
+        const chapters: TestChapter[] = [];
+        converter.createEpub = async (extracted) => {
+          chapters.push(...extracted);
+          return new Blob();
+        };
+        await converter.convert({ file: new File([bytes], 'book.txt'), language: 'en' });
+        return chapters;
+      };
+
+      const chapters = await convert(encodeUtf16(text, bigEndian));
+
+      expect(chapters).toHaveLength(20);
+      expect(chapters).toEqual(await convert(new TextEncoder().encode(text)));
+    });
+  }
 });
 
 describe('scene-break dividers do not pollute the TOC (issue #4063)', () => {

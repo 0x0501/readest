@@ -1,0 +1,1 @@
+../../../docker/volumes/db/migrations/036_stat_pages_keep_ext.sql

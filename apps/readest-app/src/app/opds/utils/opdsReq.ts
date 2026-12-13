@@ -43,9 +43,39 @@ const extractCredentialsFromURL = (
   return { url };
 };
 
-export const needsProxy = (url: string): boolean => {
-  return isWebAppPlatform() && url.startsWith('http');
+const isAppOrigin = (url: string): boolean => {
+  try {
+    return typeof window !== 'undefined' && new URL(url).origin === window.location.origin;
+  } catch {
+    return false;
+  }
 };
+
+/**
+ * The web app reaches OPDS servers through its proxy, except on its own
+ * origin: a catalog self-hosted there is fetched directly, since the browser
+ * can reach it even when the server can't reach its own public URL (#8126).
+ */
+export const needsProxy = (url: string): boolean => {
+  return isWebAppPlatform() && url.startsWith('http') && !isAppOrigin(url);
+};
+
+const isOnHost = (url: string, domain: string): boolean => {
+  try {
+    const { hostname } = new URL(url);
+    return hostname === domain || hostname.endsWith(`.${domain}`);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * standardebooks.org answers web.readest.com's proxy with 403, but serves its
+ * covers to browsers with `Access-Control-Allow-Origin: *`, so the web app
+ * loads them directly. CachedImage requests them in CORS mode.
+ */
+export const needsImageProxy = (url: string): boolean =>
+  needsProxy(url) && !isOnHost(url, 'standardebooks.org');
 
 /**
  * On iOS/macOS the webview serves the app from the secure `tauri://localhost`
@@ -84,12 +114,12 @@ export const withOriginSuppressed = (headers: Record<string, string>): Record<st
     : headers;
 
 const PROXY_OVERRIDES: Record<string, string> = {
-  standardebooks: NODE_OPDS_PROXY_URL,
+  'standardebooks.org': NODE_OPDS_PROXY_URL,
 };
 
 const getProxyBaseUrl = (url: string): string => {
   for (const [domain, proxyUrl] of Object.entries(PROXY_OVERRIDES)) {
-    if (url.includes(domain)) {
+    if (isOnHost(url, domain)) {
       return proxyUrl;
     }
   }
@@ -256,11 +286,12 @@ export const probeAuth = async (
     return null;
   }
 
-  const fetchURL = useProxy ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
+  const proxied = useProxy && needsProxy(cleanUrl);
+  const fetchURL = proxied ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
   const headers: Record<string, string> = withOriginSuppressed({
     'User-Agent': READEST_OPDS_USER_AGENT,
     Accept: 'application/atom+xml, application/xml, text/xml, */*',
-    ...(!useProxy ? normalizedCustomHeaders : {}),
+    ...(!proxied ? normalizedCustomHeaders : {}),
   });
 
   // Probe with HEAD request
@@ -368,11 +399,19 @@ export const fetchWithAuth = async (
   const preemptiveAuth =
     finalUsername && finalPassword ? createBasicAuth(finalUsername, finalPassword) : null;
 
-  const fetchURL = useProxy ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
+  const proxied = useProxy && needsProxy(cleanUrl);
+  const fetchURL = proxied ? getProxiedURL(cleanUrl, false, normalizedCustomHeaders) : cleanUrl;
+  // Fetched directly, a same-origin feed would land in the service worker's
+  // offline cache, which answers with the stored copy when the server is slow.
+  const init: RequestInit = {
+    ...options,
+    method: options.method || 'GET',
+    ...(useProxy && !proxied ? { cache: 'no-store' } : {}),
+  };
   const baseHeaders: Record<string, string> = withOriginSuppressed({
     'User-Agent': READEST_OPDS_USER_AGENT,
     Accept: 'application/atom+xml, application/xml, text/xml, */*',
-    ...(!useProxy ? normalizedCustomHeaders : {}),
+    ...(!proxied ? normalizedCustomHeaders : {}),
     ...(options.headers as Record<string, string>),
   });
   const headers: Record<string, string> = {
@@ -381,12 +420,7 @@ export const fetchWithAuth = async (
   };
 
   const fetch = isTauriAppPlatform() ? tauriFetch : window.fetch;
-  let res = await tlsFetch(
-    fetch,
-    fetchURL,
-    { ...options, method: options.method || 'GET', headers },
-    allowSelfSignedCert,
-  );
+  let res = await tlsFetch(fetch, fetchURL, { ...init, headers }, allowSelfSignedCert);
 
   // Calibre in 'digest' (or 'auto' over http) mode rejects a Basic
   // Authorization header outright with 400 "Unsupported authentication
@@ -395,12 +429,7 @@ export const fetchWithAuth = async (
   // surface the WWW-Authenticate challenge and let the retry below negotiate
   // the scheme the server actually wants.
   if (res.status === 400 && preemptiveAuth) {
-    res = await tlsFetch(
-      fetch,
-      fetchURL,
-      { ...options, method: options.method || 'GET', headers: baseHeaders },
-      allowSelfSignedCert,
-    );
+    res = await tlsFetch(fetch, fetchURL, { ...init, headers: baseHeaders }, allowSelfSignedCert);
   }
 
   // Handle authentication if needed
@@ -428,11 +457,7 @@ export const fetchWithAuth = async (
         res = await tlsFetch(
           fetch,
           fetchURL,
-          {
-            ...options,
-            method: options.method || 'GET',
-            headers: { ...headers, Authorization: authHeader },
-          },
+          { ...init, headers: { ...headers, Authorization: authHeader } },
           allowSelfSignedCert,
         );
       }

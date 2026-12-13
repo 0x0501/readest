@@ -1,10 +1,11 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Mock react-icons before importing the module under test
 vi.mock('react-icons/ri', () => ({
   RiFontSize: () => null,
   RiDashboardLine: () => null,
-  RiTranslate: () => null,
+  RiTranslate2: () => null,
   RiPlugLine: () => null,
   RiShareLine: () => null,
 }));
@@ -47,6 +48,7 @@ import {
   CommandItem,
   CommandRegistryOptions,
   CommandCategory,
+  getSettingsItemPanel,
 } from '@/services/commandRegistry';
 
 function createMockOptions(
@@ -118,6 +120,13 @@ describe('buildCommandRegistry', () => {
     // Control panel items use panelLabel 'Behavior'
     const controlItem = items.find((i) => i.id === 'settings.control.scrolledMode');
     expect(controlItem!.panelLabel).toBe('t:Behavior');
+  });
+
+  it('opens each settings search result on the panel it is listed under', () => {
+    const items = buildCommandRegistry(createMockOptions());
+    const settingsItems = items.filter((i) => i.category === 'settings');
+    const opened = settingsItems.map((i) => [i.id, getSettingsItemPanel(i.id)]);
+    expect(opened).toEqual(settingsItems.map((i) => [i.id, i.panel]));
   });
 
   it('should call openSettingsPanel when settings item action is invoked', () => {

@@ -2,7 +2,7 @@ import clsx from 'clsx';
 import React, { ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { OverlayScrollbarsComponent } from 'overlayscrollbars-react';
 import 'overlayscrollbars/overlayscrollbars.css';
-import { MdArrowBackIosNew, MdArrowForwardIos } from 'react-icons/md';
+import { MdArrowBackIosNew } from 'react-icons/md';
 import { useEnv } from '@/context/EnvContext';
 import { useDrag } from '@/hooks/useDrag';
 import { useThemeStore } from '@/store/themeStore';
@@ -10,9 +10,9 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { useDeviceControlStore } from '@/store/deviceStore';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { impactFeedback } from '@tauri-apps/plugin-haptics';
-import { getDirFromUILanguage } from '@/utils/rtl';
 import { eventDispatcher } from '@/utils/event';
 import { getHorizontalInsetStyle } from '@/utils/insets';
+import { focusEnd, hasTabStopAhead } from '@/utils/tabFocus';
 import { Overlay } from './Overlay';
 
 const VELOCITY_THRESHOLD = 0.5;
@@ -53,6 +53,8 @@ interface DialogProps {
    */
   aboveKeyboard?: boolean;
   onClose: () => void;
+  /** A sub-page's way back: the mobile back arrow, Escape and Android Back. Defaults to onClose. */
+  onBack?: () => void;
 }
 
 // Scrollable content owns the whole gesture, including at its edges where
@@ -91,6 +93,7 @@ const Dialog: React.FC<DialogProps> = ({
   useOverlayScroll = false,
   aboveKeyboard = false,
   onClose,
+  onBack,
 }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
@@ -100,7 +103,6 @@ const Dialog: React.FC<DialogProps> = ({
   // A mobile sheet sized by its content (a confirmation) rests at the bottom,
   // short of the screen's top, like a snapped one.
   const [isContentHeightSheet, setIsContentHeightSheet] = useState(false);
-  const [isRtl] = useState(() => getDirFromUILanguage() === 'rtl');
   const dialogRef = useRef<HTMLDialogElement>(null);
   // Where the finger sits relative to the sheet's top edge, so the sheet slides
   // with it instead of snapping its top edge under it — the drag handle sits at
@@ -108,6 +110,11 @@ const Dialog: React.FC<DialogProps> = ({
   const dragOffsetRef = useRef(0);
   const pendingSwipeRef = useRef<{ x: number; y: number } | null>(null);
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  // Set while a Tab that started inside the dialog moves focus.
+  const tabFromInsideRef = useRef<'forward' | 'back' | null>(null);
+  // The key listeners below are bound once per open, so they read the latest onBack here.
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
   const iconSize22 = useResponsiveSize(22);
   const isMobile = window.innerWidth < 640 || window.innerHeight < 640;
   const [keyboardInset, setKeyboardInset] = useState(0);
@@ -177,17 +184,60 @@ const Dialog: React.FC<DialogProps> = ({
   // button; a shorter one is dismissed by its handle, backdrop or own actions.
   const isFullHeightSheet = !isContentHeightSheet && (fullScreen || isFullHeightInMobile);
 
+  // `<dialog open>` without showModal() leaves the page behind it focusable, so
+  // Tab would walk out to it (#8007). When nothing focusable lies ahead inside
+  // the dialog, wrap to its other end. Only a Tab that starts inside acts: a
+  // layer above the dialog (a ModalPortal, a toast) keeps its own focus.
+  const keepTabInside = (event: KeyboardEvent) => {
+    const dialog = dialogRef.current;
+    const active = document.activeElement;
+    if (!dialog || !active || !dialog.contains(active)) return;
+    // A layer opened from inside the dialog (Add OPDS Catalog's ModalPortal)
+    // covers it without taking focus: Tab goes up into that layer. What's on
+    // top at the dialog's centre tells a layer above from one beneath it.
+    const rect = dialog.getBoundingClientRect();
+    const top = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    const cover =
+      top && !dialog.contains(top)
+        ? top.closest<HTMLElement>('[data-capture-blocking-overlay]')
+        : null;
+    if (cover) {
+      event.preventDefault();
+      focusEnd(cover, event.shiftKey);
+      return;
+    }
+    if (!hasTabStopAhead(dialog, active, event.shiftKey)) {
+      event.preventDefault();
+      focusEnd(dialog, event.shiftKey);
+      return;
+    }
+    // Engines differ on Tab stops (macOS WebKit stops only on text fields by
+    // default), so watch where this Tab lands and bring it back if it left.
+    tabFromInsideRef.current = event.shiftKey ? 'back' : 'forward';
+    setTimeout(() => (tabFromInsideRef.current = null));
+  };
+
+  const handleFocusIn = (event: FocusEvent) => {
+    const dialog = dialogRef.current;
+    const direction = tabFromInsideRef.current;
+    if (!dialog || !direction || dialog.contains(event.target as Node)) return;
+    tabFromInsideRef.current = null;
+    focusEnd(dialog, direction === 'back');
+  };
+
   const handleKeyDown = (event: KeyboardEvent | CustomEvent) => {
     // A nested confirmation owns dismissal until it closes.
     if (dialogRef.current?.querySelector('dialog[open]')) return false;
     if (event instanceof CustomEvent) {
       if (event.detail.keyName === 'Back') {
-        onClose();
+        (onBackRef.current ?? onClose)();
         return true;
       }
     } else {
       if (event.key === 'Escape') {
-        onClose();
+        (onBackRef.current ?? onClose)();
+      } else if (event.key === 'Tab') {
+        keepTabInside(event);
       }
       event.stopPropagation();
     }
@@ -207,6 +257,7 @@ const Dialog: React.FC<DialogProps> = ({
 
     setIsFullHeightInMobile(!snapHeight && isMobile);
     window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
     if (dialogRef.current) {
       dialogRef.current.addEventListener('keydown', handleKeyDown);
     }
@@ -227,6 +278,7 @@ const Dialog: React.FC<DialogProps> = ({
     return () => {
       clearTimeout(timer);
       window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
       if (appService?.isAndroidApp) {
         releaseBackKeyInterception();
         eventDispatcher.offSync('native-key-down', handleKeyDown);
@@ -395,7 +447,6 @@ const Dialog: React.FC<DialogProps> = ({
         'modal sm:min-w-90 z-50 h-full w-full items-start! bg-transparent! sm:w-full sm:items-center!',
         className,
       )}
-      dir={isRtl ? 'rtl' : undefined}
     >
       <Overlay
         captureBlocking={isOpen}
@@ -462,19 +513,16 @@ const Dialog: React.FC<DialogProps> = ({
           ) : (
             <div className='flex h-11 w-full items-center justify-between'>
               <button
-                aria-label={_('Close')}
-                onClick={onClose}
+                aria-label={onBack ? _('Back') : _('Close')}
+                aria-hidden={!isOpen}
+                onClick={onBack ?? onClose}
                 disabled={!dismissible}
                 className={clsx(
                   'btn btn-ghost btn-circle h-8 min-h-8 w-8 hover:bg-transparent focus:outline-hidden disabled:bg-transparent sm:hidden',
                   isFullHeightSheet ? 'flex' : 'hidden',
                 )}
               >
-                {isRtl ? (
-                  <MdArrowForwardIos size={iconSize22} />
-                ) : (
-                  <MdArrowBackIosNew size={iconSize22} />
-                )}
+                <MdArrowBackIosNew size={iconSize22} className='rtl:-scale-x-100' />
               </button>
               <div className='z-15 pointer-events-none absolute inset-0 flex h-11 items-center justify-center'>
                 <span className='line-clamp-1 text-center font-bold'>{title ?? ''}</span>
@@ -484,7 +532,7 @@ const Dialog: React.FC<DialogProps> = ({
                 onClick={onClose}
                 disabled={!dismissible}
                 className={
-                  'bg-base-300/65 btn btn-ghost btn-circle ml-auto hidden h-6 min-h-6 w-6 focus:outline-hidden sm:flex'
+                  'bg-base-300/65 eink:bg-transparent btn btn-ghost btn-circle ms-auto hidden h-6 min-h-6 w-6 focus:outline-hidden sm:flex'
                 }
               >
                 <svg

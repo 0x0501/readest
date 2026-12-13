@@ -30,14 +30,18 @@ import type { BookNav } from '@/services/nav';
 import { partialMD5, md5 } from '@/utils/md5';
 import { getBaseFilename, getFilename, stripDuplicateMarker } from '@/utils/path';
 import { BookDoc, DocumentLoader } from '@/libs/document';
-import { hasMediaOverlays } from '@/services/tts/mediaOverlay';
+import { hasEmbeddedNarration } from '@/services/tts/mediaOverlay';
 import { getAudiobookDirectory, isAudiobookFilePath } from '@/services/audiobook/storage';
 import { isAudiobook } from '@/utils/audiobook';
 import { tryNativeParseEpub } from '@/utils/tauriEpubBridge';
 import { tryNativeParseMobi } from '@/utils/tauriMobiBridge';
 import { tryNativeParsePdf } from '@/utils/tauriPdfBridge';
 import { isPseStreamFileName, openPseStreamBook, parsePseStreamFileName } from './opds/pseStream';
-import { DEFAULT_BOOK_SEARCH_CONFIG, DEFAULT_FIXED_LAYOUT_VIEW_SETTINGS } from './constants';
+import {
+  DEFAULT_BOOK_SEARCH_CONFIG,
+  DEFAULT_FIXED_LAYOUT_VIEW_SETTINGS,
+  SUPPORTED_BOOK_EXTS,
+} from './constants';
 import { isContentURI, isValidURL, makeSafeFilename } from '@/utils/misc';
 import { deserializeConfig, serializeConfig, serializeRawConfig } from '@/utils/serializer';
 import { ClosableFile } from '@/utils/file';
@@ -53,14 +57,37 @@ import {
 } from './bookContent';
 
 /**
+ * Formats whose metaHash is salted with the import filename, because their
+ * metadata often doesn't tell files apart: PDF boilerplate like "PowerPoint
+ * Presentation" (issue #5411), and HTML chapters a web-novel downloader saves
+ * one per file under the book's title and author (issue #7313). A library row
+ * no longer knows its import filename, so the salted hash is never recomputed.
+ * Keep in sync with FILENAME_SALTED in readest.koplugin/readest_syncconfig.lua.
+ */
+function isFilenameSalted(format: Book['format']) {
+  return format === 'PDF' || format === 'HTML';
+}
+
+/**
+ * Whether a bare UUID identifier of this format can be dropped from the
+ * import-time dedup key (issue #5959).
+ *
+ * Filename-salted formats are left out: their identity is deliberately scoped
+ * to the filename.
+ * FB2/FBZ are left out: their document-info id is a GUID minted once for the
+ * document and kept across revisions, so it is what tells two FB2s of the
+ * same title apart (issue #7150).
+ */
+function hasVolatileIdentifiers(format: Book['format']) {
+  return !isFilenameSalted(format) && format !== 'FB2' && format !== 'FBZ';
+}
+
+/**
  * Import-time fallback key for a book already in the library, or undefined when
  * its `metaHash` is already stable across re-exports (issue #5959).
- *
- * PDFs are left out: #5411 deliberately scopes their identity to the filename,
- * and a library row no longer knows the filename it was imported from.
  */
 function getStableBookHash(book: Book) {
-  if (book.format === 'PDF' || !book.metadata) return undefined;
+  if (!hasVolatileIdentifiers(book.format) || !book.metadata) return undefined;
   return getStableMetadataHash(book.metadata);
 }
 
@@ -167,6 +194,20 @@ export function selectNewImportableFiles(
     const key = normalizeFilePathForIndex(entry.fullPath, opts.osPlatform);
     return !!key && !opts.existingPaths.has(key);
   });
+}
+
+/**
+ * The extensions a watched folder's auto-import scans pick up: the formats
+ * ticked in the Import-from-Folder dialog when the folder was watched, or every
+ * supported book format for a folder watched before those were recorded.
+ * `folder` is the path exactly as stored in `settings.autoImportFolders`.
+ */
+export function getWatchedFolderExtensions(
+  folder: string,
+  formatsByFolder: Record<string, string[]> | undefined,
+): string[] {
+  const recorded = formatsByFolder?.[folder];
+  return recorded?.length ? recorded : SUPPORTED_BOOK_EXTS.filter((ext) => ext !== 'rbooks');
 }
 
 /**
@@ -497,6 +538,11 @@ export interface ImportBookInternalOptions extends ImportBookOptions {
   osPlatform?: OsPlatform;
 }
 
+// Book files an import is writing right now. The folder-import pool runs
+// imports of identical bytes at once (#5601), and the second must not take
+// the first's copy, still partway, for a file an interrupted import left short.
+const bookFilesBeingWritten = new Set<string>();
+
 /**
  * Import a book file (path, remote URL, content URI or in-memory File) into
  * the library, deduplicating against existing entries.
@@ -537,6 +583,11 @@ export async function importBook(
     lookupIndex,
     osPlatform,
   } = options;
+  // In-place is only meaningful for formats the reader can parse natively.
+  // DOCX/RTF are converted to EPUB and must be persisted into Books/ — the
+  // converted artifact is the only readable form, so binding the book to the
+  // original document path would break reader opens and sync uploads.
+  let effectiveInPlace = inPlace;
   const isPseStream = typeof file === 'string' && isPseStreamFileName(file);
 
   let loadedBook: BookDoc | undefined;
@@ -560,6 +611,7 @@ export async function importBook(
   try {
     let format: BookFormat;
     let filename: string;
+    let originalFilename: string | undefined;
     // When the Rust EPUB parser succeeds it gives us the partialMD5 for free,
     // so we can short-circuit the JS hashing pass below.
     let nativeHash: string | undefined;
@@ -574,13 +626,9 @@ export async function importBook(
         ({ book: loadedBook, format } = await openPseStreamBook(data));
         filename = file as string;
       } else {
-        if (typeof file === 'string') {
-          fileobj = await fs.openFile(file, 'None');
-          filename = fileobj.name || getFilename(file);
-        } else {
-          fileobj = file;
-          filename = file.name;
-        }
+        fileobj = typeof file === 'string' ? await fs.openFile(file, 'None') : file;
+        filename = fileobj.name;
+        originalFilename = filename;
         // A download saved as "novel.txt (1)" is still a TXT, and its title
         // should not read "novel.txt" either. Drop the duplicate marker before
         // anything downstream classifies or names the book (issue #5959).
@@ -597,6 +645,49 @@ export async function importBook(
             // Convert consumes the source; release RemoteFile/NativeFile
             // immediately so DocumentLoader / cover / write do not keep the
             // path handle pinned. Outer `finally` stays an idempotent net.
+            if (openedSource?.close) {
+              try {
+                await openedSource.close();
+              } catch {}
+            }
+            openedSource = undefined;
+          }
+        }
+        // DOCX/RTF have no native reader either: convert to EPUB up front so
+        // everything downstream (native parse, hash, metadata, storage, sync)
+        // sees an ordinary EPUB import. Same consume-the-source contract as
+        // the TXT conversion above; the conversion stays silent — no UI, no
+        // new strings — consistent with how the Send inbox already converts
+        // documents through the same worker.
+        if (/\.(docx|rtf)$/i.test(filename)) {
+          // Fall back to a managed copy: the reader can only open the
+          // converted EPUB, so an in-place binding to the source document
+          // would be unreadable.
+          if (effectiveInPlace) {
+            effectiveInPlace = false;
+          }
+          // Transient open-with cannot work either: nothing is persisted in
+          // transient mode, so there is nowhere readable to put the EPUB.
+          // Fail fast instead of returning a book bound to the raw document.
+          if (transient) {
+            throw new Error(
+              'DOCX/RTF files must be imported (converted to EPUB) before they can be read; transient open is not supported.',
+            );
+          }
+          // Dynamic import: the conversion stack (mammoth, Readability, EPUB
+          // assembly) stays out of the main bundle via code splitting.
+          const { convertToEpubWithWorker } = await import(
+            '@/services/send/conversion/conversionWorker'
+          );
+          try {
+            const bytes = await fileobj.arrayBuffer();
+            const { file: convertedFile } = await convertToEpubWithWorker({
+              kind: /\.docx$/i.test(filename) ? 'docx' : 'rtf',
+              bytes,
+              fileName: filename,
+            });
+            fileobj = convertedFile;
+          } finally {
             if (openedSource?.close) {
               try {
                 await openedSource.close();
@@ -627,7 +718,10 @@ export async function importBook(
         // tests.
         let nativeBookDoc: BookDoc | undefined;
         let nativeFormat: BookFormat | undefined;
-        if (typeof file === 'string' && !/\.txt$/i.test(filename)) {
+        // TXT/DOCX/RTF fileobj was converted in memory above, so the bytes at
+        // `path` are still the original document — don't hand those to the
+        // path-based native parsers.
+        if (typeof file === 'string' && !/(\.txt|\.docx|\.rtf)$/i.test(filename)) {
           const nativePdf = await tryNativeParsePdf(file, fileobj, osPlatform);
           if (nativePdf) {
             nativeBookDoc = nativePdf.bookDoc;
@@ -669,19 +763,19 @@ export async function importBook(
     }
 
     const hash = isPseStream ? md5(file as string) : (nativeHash ?? (await partialMD5(fileobj!)));
-
-    // PDF metadata is often generic boilerplate (e.g. every PowerPoint export
-    // is titled "PowerPoint Presentation" by the same author), so metadata
-    // alone wrongly collapses distinct files into one book (issue #5411).
-    // Salt the hash with the original filename so only same-named PDFs dedupe.
-    const metaHash = getMetadataHash(
-      loadedBook.metadata,
-      format === 'PDF' ? getBaseFilename(filename) : undefined,
-    );
-    const stableHash = format === 'PDF' ? undefined : getStableMetadataHash(loadedBook.metadata);
     let existingBook = lookupIndex
       ? lookupIndex.byHash.get(hash)
       : books.find((b) => b.hash === hash);
+    const metaHash =
+      isFilenameSalted(format) && existingBook?.metaHash
+        ? existingBook.metaHash
+        : getMetadataHash(
+            loadedBook.metadata,
+            isFilenameSalted(format) ? getBaseFilename(filename) : undefined,
+          );
+    const stableHash = hasVolatileIdentifiers(format)
+      ? getStableMetadataHash(loadedBook.metadata)
+      : undefined;
     let metaHashMatch = false;
     let oldBookDir: string | undefined;
     if (existingBook) {
@@ -742,14 +836,18 @@ export async function importBook(
       hash,
       format,
       metaHash,
-      title: formatTitle(loadedBook.metadata.title),
+      title:
+        format === 'PDF'
+          ? (existingBook?.title ?? filename.replace(/\.[^.]*$/, ''))
+          : formatTitle(loadedBook.metadata.title),
+      originalFilename: existingBook ? existingBook.originalFilename : originalFilename,
       sourceTitle: formatTitle(loadedBook.metadata.title),
       primaryLanguage,
       author: formatAuthors(loadedBook.metadata.author, primaryLanguage),
       // Cached here because the library list never opens the book: it is a
       // property of the file, so it is re-derived on every (re)import rather
       // than synced as user data.
-      hasNarration: hasMediaOverlays(loadedBook) || undefined,
+      hasNarration: (await hasEmbeddedNarration(loadedBook)) || undefined,
       pageCount: getBookDocPageCount(loadedBook, format),
       metadata: loadedBook.metadata,
       createdAt: existingBook ? existingBook.createdAt : Date.now(),
@@ -801,6 +899,7 @@ export async function importBook(
       existingBook.format = book.format;
       existingBook.metaHash = metaHash;
       existingBook.title = book.title;
+      existingBook.originalFilename = book.originalFilename;
       existingBook.sourceTitle = book.sourceTitle;
       existingBook.author = book.author;
       existingBook.primaryLanguage = book.primaryLanguage;
@@ -815,6 +914,7 @@ export async function importBook(
       existingBook.format = book.format;
       existingBook.metaHash = metaHash;
       existingBook.title = book.title;
+      existingBook.originalFilename = book.originalFilename;
       existingBook.sourceTitle = book.sourceTitle;
       existingBook.author = book.author;
       existingBook.primaryLanguage = book.primaryLanguage;
@@ -823,6 +923,8 @@ export async function importBook(
       existingBook.metadataUpdatedAt = existingBook.updatedAt;
       existingBook.downloadedAt = Date.now();
     }
+    // The native parsers read no Media Overlays, so their imports can't tell.
+    if (existingBook && !nativeHash) existingBook.hasNarration = book.hasNarration;
 
     // Idempotent create (recursive): a plain createDir defaults to
     // non-recursive and throws if the dir already exists, and the check-then-
@@ -831,32 +933,52 @@ export async function importBook(
     // (Sentry READEST-H). create_dir_all is a no-op when the dir exists.
     await fs.createDir(getDir(book), 'Books', true);
     const bookFilename = getLocalBookFilename(book);
+    const canWriteBookFile = saveBook && !transient && !effectiveInPlace && !!fileobj;
+    const bookFileExists = canWriteBookFile && (await fs.exists(bookFilename, 'Books'));
+    // An import killed mid-copy leaves a short file here. Trusting it because
+    // it exists made the next import of the same book report success on a
+    // book that can't open (#8307).
+    const bookFileIsShort =
+      bookFileExists &&
+      !bookFilesBeingWritten.has(bookFilename) &&
+      (await fs.stats(bookFilename, 'Books')).size < fileobj!.size;
+    if (bookFileIsShort) {
+      // The short file may have been uploaded; upload the whole one again.
+      book.uploadedAt = null;
+      if (existingBook) existingBook.uploadedAt = null;
+    }
     const willWriteBookFile =
-      saveBook &&
-      !transient &&
-      !inPlace &&
-      !!fileobj &&
-      (!(await fs.exists(bookFilename, 'Books')) ||
+      canWriteBookFile &&
+      (!bookFileExists ||
+        bookFileIsShort ||
         (overwrite && file !== `${await fs.getPrefix('Books')}/${bookFilename}`));
     if (willWriteBookFile && fileobj) {
-      if (/\.txt$/i.test(filename)) {
-        await fs.writeFile(bookFilename, 'Books', fileobj);
-      } else if (typeof file === 'string' && isContentURI(file)) {
-        // openFile has already materialized opaque providers into a seekable
-        // NativeFile. Reuse that path instead of streaming the provider URI a
-        // second time into Books.
-        await fs.writeFile(bookFilename, 'Books', fileobj);
-      } else if (typeof file === 'string' && !isValidURL(file)) {
-        try {
-          // try to copy the file directly first in case of large files to avoid memory issues
-          // on desktop when reading recursively from selected directory the direct copy will fail
-          // due to permission issues, then fallback to read and write files
-          await fs.copyFile(file, 'None', bookFilename, 'Books');
-        } catch {
-          await fs.writeFile(bookFilename, 'Books', await fileobj.arrayBuffer());
+      bookFilesBeingWritten.add(bookFilename);
+      try {
+        if (/(\.txt|\.docx|\.rtf)$/i.test(filename)) {
+          // The import converted fileobj in memory; the file at `path` still
+          // holds the original document, so write the EPUB bytes — never copy
+          // the source path into Books.
+          await fs.writeFile(bookFilename, 'Books', fileobj);
+        } else if (typeof file === 'string' && isContentURI(file)) {
+          // openFile has already materialized opaque providers into a seekable
+          // NativeFile. Reuse that path instead of streaming the provider URI a
+          // second time into Books.
+          await fs.writeFile(bookFilename, 'Books', fileobj);
+        } else if (typeof file === 'string' && !isValidURL(file)) {
+          try {
+            // try to copy the file directly first in case of large files to avoid memory issues
+            // on desktop when reading recursively from selected directory the direct copy will fail
+            // due to permission issues, then fallback to read and write files
+            await fs.copyFile(file, 'None', bookFilename, 'Books');
+          } catch {
+            await fs.writeFile(bookFilename, 'Books', await fileobj.arrayBuffer());
+          }
+        } else {
+          await fs.writeFile(bookFilename, 'Books', fileobj);
         }
-      } else {
-        await fs.writeFile(bookFilename, 'Books', fileobj);
+      } finally {
+        bookFilesBeingWritten.delete(bookFilename);
       }
     }
     // A metaHash match re-keys the book to the incoming file's hash directory
@@ -882,13 +1004,7 @@ export async function importBook(
       }
     }
     if (saveCover && (!(await fs.exists(getCoverFilename(book), 'Books')) || overwrite)) {
-      let cover = await loadedBook.getCover();
-      if (cover?.type === 'image/svg+xml') {
-        try {
-          console.log('Converting SVG cover to PNG...');
-          cover = await svg2png(cover);
-        } catch {}
-      }
+      const cover = await getBookDocCover(loadedBook);
       if (cover) {
         const coverBytes = await cover.arrayBuffer();
         await fs.writeFile(getCoverFilename(book), 'Books', coverBytes);
@@ -1024,7 +1140,7 @@ export async function importBook(
       if (isValidURL(file)) {
         book.url = file;
         if (existingBook) existingBook.url = file;
-      } else if (transient || inPlace) {
+      } else if (transient || effectiveInPlace) {
         // transient: source file is loaded directly, never persisted in Books/.
         // inPlace: source file is inside the user's library root and we read it
         // there directly instead of duplicating it under Books/<hash>/.
@@ -1034,11 +1150,20 @@ export async function importBook(
           // Keep the path it is losing so the auto-import scan knows both
           // files are accounted for (transient previews are never persisted,
           // so there is nothing to remember for them).
-          if (inPlace && !transient) {
+          if (effectiveInPlace && !transient) {
             displaceSourcePath(existingBook, file, osPlatform);
           }
           existingBook.filePath = file;
         }
+      } else if (inPlace) {
+        // A converted DOCX/RTF lives in Books/; remember its watched source so
+        // the auto-import scan doesn't convert it again on every pass.
+        const target = existingBook || book;
+        const key = normalizeFilePathForIndex(file, osPlatform);
+        const known = (target.altFilePaths ?? []).map((p) =>
+          normalizeFilePathForIndex(p, osPlatform),
+        );
+        if (!known.includes(key)) target.altFilePaths = [...(target.altFilePaths ?? []), file];
       }
     }
     // Now that `filePath` is set, keep the path index in sync so later files
@@ -1046,7 +1171,7 @@ export async function importBook(
     // in-place fast path. Only persistent in-place imports go into the
     // index — transient previews are short-lived and never persisted to
     // the library so indexing them would just leak references.
-    if (lookupIndex && inPlace && !transient && typeof file === 'string') {
+    if (lookupIndex && effectiveInPlace && !transient && typeof file === 'string') {
       const indexedBook = existingBook || book;
       if (indexedBook.filePath) {
         const key = normalizeFilePathForIndex(indexedBook.filePath, osPlatform);
@@ -1233,6 +1358,39 @@ export async function fetchBookDetails(
   }
 }
 
+/** The cover embedded in a book, with an SVG cover converted to PNG. */
+async function getBookDocCover(bookDoc: BookDoc): Promise<Blob | null> {
+  let cover = await bookDoc.getCover();
+  if (cover?.type === 'image/svg+xml') {
+    try {
+      console.log('Converting SVG cover to PNG...');
+      cover = await svg2png(cover);
+    } catch {}
+  }
+  return cover;
+}
+
+/**
+ * Read the cover embedded in a book's file, which may differ from the cover.png
+ * stored at import once the file is edited elsewhere (#8299).
+ */
+export async function extractBookCover(fs: FileSystem, book: Book): Promise<Blob | null> {
+  const { file } = await loadBookContent(fs, book);
+  let bookDoc: BookDoc | undefined;
+  try {
+    ({ book: bookDoc } = await new DocumentLoader(file).open());
+    return bookDoc ? await getBookDocCover(bookDoc) : null;
+  } finally {
+    try {
+      await bookDoc?.destroy?.();
+    } catch {}
+    const f = file as ClosableFile;
+    if (f && f.close) {
+      await f.close();
+    }
+  }
+}
+
 /**
  * Refresh metadata for a single book by re-opening and re-parsing its file.
  * Updates series info, language, page count, and other metadata fields without modifying
@@ -1246,10 +1404,11 @@ export async function refreshBookMetadata(fs: FileSystem, book: Book): Promise<b
     ({ book: bookDoc } = await new DocumentLoader(file).open());
     if (!bookDoc) return false;
 
-    book.metadata = bookDoc.metadata;
-    // PDF metaHash is salted with the original import filename (issue #5411),
-    // which is lost after import — keep the value stamped at import time.
-    if (book.format !== 'PDF' || !book.metaHash) {
+    const kosyncFilename = book.metadata?.kosyncFilename;
+    book.metadata = { ...bookDoc.metadata, ...(kosyncFilename && { kosyncFilename }) };
+    // A filename-salted metaHash can't be reproduced after import (the
+    // original filename is lost), so keep the value stamped at import time.
+    if (!isFilenameSalted(book.format) || !book.metaHash) {
       book.metaHash = getMetadataHash(bookDoc.metadata);
     }
     const primaryLanguage = getPrimaryLanguage(bookDoc.metadata.language);

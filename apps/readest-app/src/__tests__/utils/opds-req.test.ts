@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deserializeCustomHeaders } from '@/utils/customHeaders';
 
@@ -72,6 +73,16 @@ describe('opdsReq', () => {
       expect(needsProxy('/local/path/image.jpg')).toBe(false);
       expect(needsProxy('data:image/png;base64,...')).toBe(false);
     });
+
+    // A self-hosted web app can serve a catalog on its own origin that its
+    // server can't reach through the public URL, while the browser can (#8126).
+    it("fetches only the web app's own origin directly", () => {
+      isWebAppPlatform.mockReturnValue(true);
+      const feed = new URL('/opds/catalog.xml', window.location.href);
+      expect(needsProxy(feed.href)).toBe(false);
+      feed.port = '8787';
+      expect(needsProxy(feed.href)).toBe(true);
+    });
   });
 
   describe('needsNativeImageFetch (#6637)', () => {
@@ -143,6 +154,34 @@ describe('opdsReq', () => {
       const proxied = getProxiedURL(url);
       expect(proxied).toContain('/node-api/opds/proxy');
     });
+
+    it('uses the node proxy only for a standardebooks.org host, not a URL that mentions it', () => {
+      // Fireside Folio's cover proxy names the Standard Ebooks cover in its query.
+      const url =
+        'https://firesidefolio.com/img/ext?w=400&u=https%3A%2F%2Fstandardebooks.org%2Febooks%2Fa%2Fb%2Fdownloads%2Fcover.jpg';
+      expect(getProxiedURL(url, true)).toMatch(/^\/api\/opds\/proxy\?/);
+      expect(getProxiedURL('https://www.standardebooks.org/feeds/opds')).toMatch(
+        /^\/node-api\/opds\/proxy\?/,
+      );
+    });
+  });
+
+  describe('needsImageProxy', () => {
+    it('loads Standard Ebooks covers directly on the web, and proxies every other cover', async () => {
+      // web.readest.com's proxy gets 403 from standardebooks.org, which serves
+      // covers to browsers with Access-Control-Allow-Origin: *.
+      const { needsImageProxy } = await import('@/app/opds/utils/opdsReq');
+      isWebAppPlatform.mockReturnValue(true);
+      expect(
+        needsImageProxy('https://standardebooks.org/ebooks/a/b/downloads/cover-thumbnail.jpg'),
+      ).toBe(false);
+      expect(
+        needsImageProxy('https://firesidefolio.com/img/ext?u=https%3A%2F%2Fstandardebooks.org'),
+      ).toBe(true);
+      expect(needsImageProxy('https://m.gutenberg.org/cache/epub/1/pg1.cover.medium.jpg')).toBe(
+        true,
+      );
+    });
   });
 
   describe('fetchWithAuth', () => {
@@ -183,6 +222,26 @@ describe('opdsReq', () => {
       const init = fetchMock.mock.calls[0]![1] as RequestInit;
       const headers = init.headers as Record<string, string>;
       expect(headers['Authorization']).toBeUndefined();
+    });
+
+    it('fetches a same-origin catalog directly, with its credentials and headers (#8126)', async () => {
+      fetchMock.mockResolvedValue(makeResponse({ status: 200, body: '<feed/>' }));
+      const feed = new URL('/opds/catalog.xml', window.location.href).href;
+
+      await fetchWithAuth(feed, 'alice', 's3cret', true, {}, { 'X-Api-Key': 'key' });
+      await fetchWithAuth('https://opds.example.com/feed', undefined, undefined, true);
+
+      const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit];
+      expect(url).toBe(feed);
+      const headers = init.headers as Record<string, string>;
+      expect(headers['Authorization']).toBe(`Basic ${btoa('alice:s3cret')}`);
+      expect(headers['X-Api-Key']).toBe('key');
+      // Kept out of the service worker's offline cache, unlike a proxied feed,
+      // whose cache headers the proxy sets.
+      expect(init.cache).toBe('no-store');
+      const [proxyUrl, proxyInit] = fetchMock.mock.calls[1]! as [string, RequestInit];
+      expect(new URL(proxyUrl, window.location.href).pathname).toBe('/api/opds/proxy');
+      expect(proxyInit.cache).toBeUndefined();
     });
 
     it('passes preemptive auth to the proxy as a header, never in its URL', async () => {

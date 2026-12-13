@@ -15,7 +15,7 @@ interface AuthContextType {
   token: string | null;
   user: AuthUser | null;
   logout: () => void;
-  refresh: () => void;
+  refresh: () => Promise<boolean>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -83,10 +83,11 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   // deleting a book leaves the quota bar reading the old figure until a fresh
   // one is minted. Only the token changes; the user did not.
   const refresh = useCallback(async () => {
-    const token = await mintAccessToken();
-    if (!token) return;
+    const token = await mintAccessToken().catch(() => null);
+    if (!token) return false;
     localStorage.setItem('token', token);
     setToken(token);
+    return true;
   }, []);
 
   const value = useMemo(() => ({ token, user, logout, refresh }), [token, user, logout, refresh]);

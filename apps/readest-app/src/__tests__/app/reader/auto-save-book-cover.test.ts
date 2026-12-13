@@ -1,0 +1,131 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { renderHook } from '@testing-library/react';
+
+const h = vi.hoisted(() => {
+  const fallbackBytes = new ArrayBuffer(8);
+  const appService = {
+    resolveFilePath: vi.fn(async (path: string, base: string) => `/${base}/${path}`),
+    exists: vi.fn(async (_path: string, _base: string) => false),
+    copyFile: vi.fn(async (..._args: unknown[]) => {}),
+    writeFile: vi.fn(async (..._args: unknown[]) => {}),
+  };
+  const settings = {
+    savedBookCoverForLockScreen: 'default',
+    savedBookCoverForLockScreenPath: '',
+  };
+  const book = {
+    hash: 'abc123',
+    format: 'TXT',
+    title: 'A Book Without Cover',
+    author: 'Jane Doe',
+  };
+  return {
+    fallbackBytes,
+    appService,
+    settings,
+    book,
+    isTauri: false,
+    renderFallbackCover: vi.fn(async (_book: unknown) => fallbackBytes),
+    invoke: vi.fn(async (..._args: unknown[]): Promise<unknown> => undefined),
+    svg2png: vi.fn(async (_svg: Blob) => new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])])),
+  };
+});
+
+vi.mock('@/context/EnvContext', () => ({
+  useEnv: () => ({ envConfig: {}, appService: h.appService }),
+}));
+vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (s: string) => s }));
+vi.mock('@/services/environment', () => ({ isTauriAppPlatform: () => h.isTauri }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }));
+vi.mock('@/utils/svg', () => ({ svg2png: h.svg2png }));
+vi.mock('@/store/settingsStore', () => ({
+  useSettingsStore: {
+    getState: () => ({ settings: h.settings, setSettings: vi.fn(), saveSettings: vi.fn() }),
+  },
+}));
+vi.mock('@/store/bookDataStore', () => ({
+  useBookDataStore: { getState: () => ({ getBookData: () => ({ book: h.book }) }) },
+}));
+vi.mock('@/utils/cover', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  renderFallbackCover: h.renderFallbackCover,
+}));
+
+import { useBookCoverAutoSave } from '@/app/reader/hooks/useAutoSaveBookCover';
+
+const runAutoSave = async () => {
+  renderHook(() => useBookCoverAutoSave('abc123-key'));
+  await vi.advanceTimersByTimeAsync(5000);
+};
+
+describe('useBookCoverAutoSave', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    h.settings.savedBookCoverForLockScreen = 'default';
+    h.settings.savedBookCoverForLockScreenPath = '';
+    h.isTauri = false;
+    h.book.format = 'TXT';
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test('a book without a cover saves a title and author image', async () => {
+    h.appService.exists.mockResolvedValue(false);
+
+    await runAutoSave();
+
+    expect(h.renderFallbackCover).toHaveBeenCalledWith(h.book);
+    expect(h.appService.writeFile).toHaveBeenCalledWith(
+      'last-book-cover.png',
+      'Images',
+      h.fallbackBytes,
+    );
+    expect(h.appService.copyFile).not.toHaveBeenCalled();
+    expect(h.settings.savedBookCoverForLockScreen).toBe('abc123');
+  });
+
+  test('the fallback image goes to the folder the user picked', async () => {
+    h.appService.exists.mockResolvedValue(false);
+    h.settings.savedBookCoverForLockScreenPath = '/storage/emulated/0/Screensaver';
+
+    await runAutoSave();
+
+    expect(h.appService.writeFile).toHaveBeenCalledWith(
+      '/storage/emulated/0/Screensaver/last-book-cover.png',
+      'None',
+      h.fallbackBytes,
+    );
+  });
+
+  test('a book with a cover still copies its cover', async () => {
+    h.appService.exists.mockResolvedValue(true);
+
+    await runAutoSave();
+
+    expect(h.renderFallbackCover).not.toHaveBeenCalled();
+    expect(h.appService.copyFile).toHaveBeenCalledWith(
+      '/Books/abc123/cover.png',
+      'None',
+      'last-book-cover.png',
+      'Images',
+    );
+  });
+
+  test('an SVG cover is saved as a PNG the screensaver can read', async () => {
+    h.isTauri = true;
+    h.book.format = 'EPUB';
+    const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>');
+    h.invoke.mockResolvedValue({ bytes: Array.from(svg), mime: 'image/svg+xml' });
+
+    await runAutoSave();
+
+    expect(h.invoke).toHaveBeenCalledWith('extract_epub_cover_full', expect.anything());
+    const [filename, base, data] = h.appService.writeFile.mock.calls[0]!;
+    expect([filename, base]).toEqual(['last-book-cover.png', 'Images']);
+    expect(Array.from(new Uint8Array(data as ArrayBuffer))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(await (h.svg2png.mock.calls[0]![0] as Blob).text()).toBe(new TextDecoder().decode(svg));
+  });
+});

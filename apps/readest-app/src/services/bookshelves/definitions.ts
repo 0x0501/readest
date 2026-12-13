@@ -44,13 +44,16 @@ export const bookshelfName = (shelf: BookshelfDefinition) =>
         : shelf.id === FINISHED_BOOKSHELF_ID
           ? _('Finished books')
           : _('Default'));
+// The View menu's layout for shelves that aren't a carousel.
+export const viewModeLayout = (viewMode: string | undefined | null): BookshelfLayout =>
+  viewMode === 'list' || viewMode === 'masonry' ? viewMode : 'grid';
 // Keep existing serialized layouts compatible; only Carousel is a per-shelf choice.
 export const resolveBookshelfLayout = (
   shelf: BookshelfDefinition,
   viewMode: string | undefined | null,
-): BookshelfLayout =>
-  shelf.layout === 'carousel' ? 'carousel' : viewMode === 'list' ? 'list' : 'grid';
+): BookshelfLayout => (shelf.layout === 'carousel' ? 'carousel' : viewModeLayout(viewMode));
 export const BOOKSHELF_SORT_LABELS: Record<LibrarySortByType, string> = {
+  custom: _('Custom'),
   title: _('Title'),
   author: _('Author'),
   updated: _('Date Read'),
@@ -94,7 +97,7 @@ const ruleSchema: z.ZodType<BookshelfRule> = z
     value: z.union([z.string().max(4000), z.number().finite(), z.boolean()]).optional(),
     unit: z.enum(['days', 'months', 'years']).optional(),
   })
-  .strict()
+  .loose()
   .refine(
     (rule) => {
       const field = getBookshelfField(rule.field, rule.kind);
@@ -137,8 +140,21 @@ const groupSchema = (depth: number): z.ZodType<BookshelfFilterGroup> =>
         .min(depth ? 1 : 0, { message: _('Complete every filter condition.') })
         .max(50),
     })
-    .strict();
-export const bookshelfSchema: z.ZodType<BookshelfDefinition> = z
+    .loose();
+const bookshelfSortSchema = z
+  .object({
+    by: z.enum(Object.values(LibrarySortByType).filter((value) => value !== 'custom')),
+    ascending: z.boolean(),
+    thenBy: z.enum([
+      ...Object.values(LibrarySortByType).filter((value) => value !== 'custom'),
+      'none',
+    ]),
+    thenAscending: z.boolean(),
+  })
+  .loose();
+// Every synced shelf object is loose: devices update at different times, and a
+// field added by a newer version must not hide the shelf or be dropped on edit.
+export const persistedBookshelfSchema: z.ZodType<BookshelfDefinition> = z
   .object({
     id: bookshelfIdSchema,
     name: z.string().max(120),
@@ -147,23 +163,19 @@ export const bookshelfSchema: z.ZodType<BookshelfDefinition> = z
     hideCovers: z.boolean().optional(),
     coverFit: z.enum(['crop', 'fit']).optional(),
     skeuomorphicCovers: z.boolean().optional(),
+    showPageCount: z.boolean().optional(),
+    plainPlaceholderCovers: z.boolean().optional(),
+    coverOnly: z.boolean().optional(),
     filters: groupSchema(0),
     useGlobalGrouping: z.boolean().optional(),
     groupBy: z.enum(Object.values(LibraryGroupByType)).optional(),
     useGlobalSort: z.boolean().optional(),
-    sort: z
-      .object({
-        by: z.enum(Object.values(LibrarySortByType)),
-        ascending: z.boolean(),
-        thenBy: z.enum([...Object.values(LibrarySortByType), 'none']),
-        thenAscending: z.boolean(),
-      })
-      .strict(),
+    sort: bookshelfSortSchema,
     limit: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     exclusive: z.boolean(),
     includeExclusiveBooks: z.boolean(),
   })
-  .strict()
+  .loose()
   .refine((s) => isBuiltinBookshelf(s.id) || !!s.name.trim(), {
     message: _('Enter a bookshelf name.'),
   })
@@ -176,6 +188,44 @@ export const bookshelfSchema: z.ZodType<BookshelfDefinition> = z
   // position field and envelope stamps, or the server rejects the row forever.
   .refine((s) => new TextEncoder().encode(JSON.stringify(s)).length <= 60000, {
     message: _('This bookshelf has too many or too long filter conditions.'),
+  });
+/** Keep the shared definition readable by clients predating custom ordering. */
+export const persistedBookshelfDefinition = (shelf: BookshelfDefinition): BookshelfDefinition => {
+  const {
+    manualOrder: _order,
+    manualOrderUpdatedAt: _orderUpdatedAt,
+    customSortFallback,
+    ...definition
+  } = shelf;
+  if (definition.sort.by === 'custom') {
+    definition.sort =
+      customSortFallback && customSortFallback.by !== 'custom'
+        ? customSortFallback
+        : { by: 'updated', ascending: false, thenBy: 'none', thenAscending: true };
+  }
+  return definition;
+};
+// Editors receive hydrated order and mode; both have their own replica records.
+export const bookshelfSchema: z.ZodType<BookshelfDefinition> = z
+  .unknown()
+  .transform((value, ctx) => {
+    let definition = value;
+    if (
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      'sort' in value &&
+      value.sort &&
+      typeof value.sort === 'object'
+    ) {
+      definition = persistedBookshelfDefinition(value as BookshelfDefinition);
+    }
+    const parsed = persistedBookshelfSchema.safeParse(definition);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) ctx.addIssue({ ...issue });
+      return z.NEVER;
+    }
+    return value as BookshelfDefinition;
   });
 export const createBookshelf = (name: string, id = crypto.randomUUID()): BookshelfDefinition => ({
   id,
@@ -248,7 +298,9 @@ export const defaultBookshelves = (settings: Partial<SystemSettings>): Bookshelf
     skeuomorphicCovers: settings.librarySkeuomorphicCovers ?? false,
     coverFit: settings.libraryCoverFit || 'crop',
     hideCovers: settings.libraryHideCovers ?? false,
-    layout: settings.libraryViewMode || 'grid',
+    // Synced definitions only accept the stored layouts; older clients would
+    // drop a Default shelf saved as Masonry and show no books.
+    layout: settings.libraryViewMode === 'list' ? 'list' : 'grid',
     sort: {
       by:
         (settings.librarySortByAuto ?? true) && settings.libraryGroupBy === 'series'

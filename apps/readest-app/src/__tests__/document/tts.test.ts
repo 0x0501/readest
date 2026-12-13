@@ -572,6 +572,20 @@ describe('TTS', () => {
       expect(marks[0]?.offset).toBe(0);
     });
 
+    it('keeps the entire translation around an inline span in another language', () => {
+      const doc = createHTMLDoc(
+        '<p>Source sentence.<font lang="fr">En passant par <span lang="de">Berlin</span>, nous sommes rentrés.</font></p>',
+        { lang: 'en' },
+      );
+      const tts = new TTS(doc, textWalker, undefined, highlight, 'sentence');
+
+      const translated = filterSSMLWithLang(tts.start()!, 'fr');
+      const xml = new DOMParser().parseFromString(translated, 'application/xml');
+      expect(xml.querySelector('parsererror')).toBeNull();
+      expect(xml.documentElement.textContent).toBe('En passant par Berlin, nous sommes rentrés.');
+      expect(xml.querySelector('mark')).not.toBeNull();
+    });
+
     it('keeps the first sentence when a translated paragraph contains multiple sentences', () => {
       const doc = createHTMLDoc(
         '<p>Source sentence.<font lang="ru">О все воинство небесное! О земля! Что дальше?</font></p>',
@@ -614,8 +628,8 @@ describe('TTS', () => {
 });
 
 describe('sentence segmentation', () => {
-  const sentencesOf = (text: string) => {
-    const doc = createHTMLDoc(`<p>${text}</p>`, { lang: 'en' });
+  const sentencesOf = (text: string, lang = 'en') => {
+    const doc = createHTMLDoc(`<p>${text}</p>`, { lang });
     return [...getSentences(doc, textWalker, ttsNodeFilter, 'sentence')].map(({ range }) =>
       range.toString().trim(),
     );
@@ -644,6 +658,83 @@ describe('sentence segmentation', () => {
       'Mr. Baggins met Dr. Smith on St. James St. today.',
       'J. R. R. Tolkien wrote it, e.g. this one.',
       'The end.',
+    ]);
+  });
+
+  // #8217: with no space after 。！？ the segmenter ended a sentence after the
+  // opening quote or bracket of the next one.
+  it('puts an opening quote after a CJK sentence end in the next sentence', () => {
+    expect(
+      sentencesOf('小家伙正在发脾气，把麦片往墙上摔。“臭小子。”德思礼先生嘟哝了一句。', 'zh'),
+    ).toEqual(['小家伙正在发脾气，把麦片往墙上摔。', '“臭小子。”', '德思礼先生嘟哝了一句。']);
+    expect(
+      sentencesOf(
+        '他走了。“（注）这是。”完了。《红楼梦》很好。真的吗？「是的。」走吧！『好』',
+        'zh',
+      ),
+    ).toEqual([
+      '他走了。',
+      '“（注）这是。”',
+      '完了。',
+      '《红楼梦》很好。',
+      '真的吗？',
+      '「是的。」',
+      '走吧！',
+      '『好』',
+    ]);
+  });
+
+  it('splits back-to-back quoted lines before the second opening quote', () => {
+    expect(sentencesOf('“你好。”“我很好。”他说。', 'zh')).toEqual([
+      '“你好。”',
+      '“我很好。”',
+      '他说。',
+    ]);
+    expect(sentencesOf('「はい。」「いいえ。」と彼は言った。', 'ja')).toEqual([
+      '「はい。」',
+      '「いいえ。」',
+      'と彼は言った。',
+    ]);
+  });
+
+  it('leaves closing quotes, and sentences not ended by 。！？, as the segmenter splits them', () => {
+    expect(sentencesOf('他说：“好。”他走了。', 'zh')).toEqual(['他说：“好。”', '他走了。']);
+    // German closes a quote with “, which is an opening quote elsewhere.
+    for (const [text, lang] of [
+      ['Er sagte: „Halt.“„Nein.“ Dann ging er.', 'de'],
+      ['He said, “Stop.” Then he left.', 'en'],
+    ] as const) {
+      const segments = new Intl.Segmenter(lang, { granularity: 'sentence' }).segment(text);
+      expect(sentencesOf(text, lang)).toEqual([...segments].map(({ segment }) => segment.trim()));
+    }
+  });
+});
+
+// Bilingual EPUBs as Immersive Translate exports them: each paragraph ends
+// with its translation. Hide Embedded Translation hides those (#8535).
+describe('embedded translations', () => {
+  const doc = () =>
+    createHTMLDoc(
+      '<p>In a 2009 address, President Obama issued this challenge.' +
+        '<span class="notranslate immersive-translate-target-wrapper" lang="zh-CN"><br>' +
+        '<span class="notranslate immersive-translate-target-translation-block-wrapper">' +
+        '<span class="notranslate immersive-translate-target-inner">在2009年的一次讲话中，奥巴马总统提出了这一挑战。</span>' +
+        '</span></span></p>' +
+        '<p>Critical thinking matters.</p>',
+    );
+  const spoken = (filter: (node: Node) => number) =>
+    [...getSentences(doc(), textWalker, filter, 'sentence')].map(({ range }) =>
+      range.toString().trim(),
+    );
+
+  it('reads them by default', () => {
+    expect(spoken(createTTSNodeFilter()).join(' ')).toContain('奥巴马');
+  });
+
+  it('skips them while they are hidden, and reads the rest', () => {
+    expect(spoken(createTTSNodeFilter({ skipEmbeddedTranslation: true }))).toEqual([
+      'In a 2009 address, President Obama issued this challenge.',
+      'Critical thinking matters.',
     ]);
   });
 });

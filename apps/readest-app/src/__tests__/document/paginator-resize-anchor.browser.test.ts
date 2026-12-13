@@ -131,4 +131,34 @@ describe('Paginator resize keeps the reading position (browser)', () => {
     await resizeTo(...PORTRAIT);
     expect(paginator.page).toBe(pageBefore);
   }, 30000);
+
+  it('keeps the first scrolled reading position when a pinned panel narrows the book', async () => {
+    paginator = createPaginator(940, 510);
+    paginator.setAttribute('flow', 'scrolled');
+    paginator.setAttribute('no-continuous-scroll', '');
+    paginator.open(book);
+    const sections = book.sections!;
+    const index = sections.reduce(
+      (best, section, i) => ((section.size ?? 0) > (sections[best]!.size ?? 0) ? i : best),
+      0,
+    );
+    // This navigation reports a position but leaves scrollTop at zero.
+    await paginator.goTo({ index, anchor: 0 });
+    await sleep(SCROLL_DEBOUNCE_SETTLE_MS);
+
+    const scroller = paginator.shadowRoot!.getElementById('container')!;
+    expect(scroller.scrollTop).toBe(0);
+    // Settle from the scroll event, not from setting scrollTop: on a loaded
+    // machine the event can arrive after a sleep started here has run out,
+    // with the paginator's debounced relocate still pending (#8268).
+    const scrolled = new Promise((r) => scroller.addEventListener('scroll', r, { once: true }));
+    scroller.scrollTop = 1100;
+    // A scroller that can't move fires no scroll event: fail here, not on timeout.
+    expect(scroller.scrollTop).toBe(1100);
+    await scrolled;
+    await sleep(SCROLL_DEBOUNCE_SETTLE_MS);
+
+    await resizeTo(590, 510);
+    expect(scroller.scrollTop).toBeGreaterThan(1000);
+  }, 10000);
 });

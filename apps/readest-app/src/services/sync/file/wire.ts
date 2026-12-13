@@ -1,3 +1,5 @@
+import type { TTSPacks } from '@/utils/ttsPacks';
+import type { UserStylesheets } from '@/utils/userStylesheets';
 import { Book, BookConfig, BookNote } from '@/types/book';
 
 /**
@@ -29,8 +31,8 @@ export interface RemoteBookConfig {
   /**
    * The user-entered reference page count (issue #5716). It stands in for a
    * page list the book doesn't ship, so it is a fact about the book's print
-   * edition rather than a device preference — the one viewSettings key that
-   * crosses devices.
+   * edition rather than a device preference, so it crosses devices like the
+   * book's own stylesheets below.
    *
    * It rides its own envelope key instead of `config.viewSettings` on purpose:
    * `mergeBookConfig` spreads `config` wholesale, so a nested viewSettings
@@ -39,6 +41,19 @@ export interface RemoteBookConfig {
    * `resolveReferencePageCount` treats an absent count as "no opinion".
    */
   referencePageCount?: number;
+  /**
+   * The downloaded read-aloud packs each sync destination holds. Its own key
+   * like referencePageCount: it merges as a union, not by updatedAt, which the
+   * scalar spread over `config` would do. Optional + additive.
+   */
+  ttsPacks?: TTSPacks;
+  /**
+   * The book's own custom CSS and the clock it merges on (#8245; see
+   * `pickNewerUserStylesheets`). Its own key like referencePageCount, as the
+   * literal stylesheets: this wire carries no global settings to compare with.
+   * Optional + additive.
+   */
+  userStylesheets?: Partial<UserStylesheets>;
   writerDeviceId: string;
   writerVersion: 'readest-webdav-1';
   /** When the writer last touched the row (client wall clock, millis). */
@@ -48,9 +63,10 @@ export interface RemoteBookConfig {
 /**
  * Convert the live local BookConfig into the wire envelope. We deliberately
  * drop transient view state (search config, RSVP position, viewSettings,
- * etc.) — those are device-local UI preferences, not progress. The lone
- * exception is `referencePageCount`, which is book data wearing a view-setting
- * costume; it travels as its own envelope key (see RemoteBookConfig).
+ * etc.) — those are device-local UI preferences, not progress. The
+ * exceptions are `referencePageCount` and the book's own stylesheets, which
+ * are book data wearing a view-setting costume; each travels as its own
+ * envelope key (see RemoteBookConfig).
  *
  * Why the rest of viewSettings stays local even though it lives in BookConfig:
  *   - Different devices have different screen sizes / DPI / typography
@@ -79,7 +95,8 @@ export const buildRemotePayload = (
     xpointer: config.xpointer,
     updatedAt: config.updatedAt,
   };
-  const referencePageCount = config.viewSettings?.referencePageCount;
+  const { referencePageCount, userStylesheet, userUIStylesheet, userStylesheetsUpdatedAt } =
+    config.viewSettings ?? {};
   return {
     schemaVersion: 1,
     bookHash: book.hash,
@@ -87,6 +104,10 @@ export const buildRemotePayload = (
     config: trimmed,
     booknotes: config.booknotes ?? [],
     ...(referencePageCount ? { referencePageCount } : {}),
+    ...(config.ttsPacks ? { ttsPacks: config.ttsPacks } : {}),
+    ...(userStylesheetsUpdatedAt
+      ? { userStylesheets: { userStylesheet, userUIStylesheet, userStylesheetsUpdatedAt } }
+      : {}),
     writerDeviceId: deviceId,
     writerVersion: 'readest-webdav-1',
     updatedAt: Date.now(),

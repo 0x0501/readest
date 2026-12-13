@@ -1,0 +1,1 @@
+../../../docker/volumes/db/migrations/037_ai_credits.sql

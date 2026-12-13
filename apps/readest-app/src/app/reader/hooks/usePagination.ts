@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { FoliateView } from '@/types/view';
 import { ViewSettings } from '@/types/book';
@@ -15,10 +15,10 @@ import {
   KeyCandidate,
 } from '@/utils/keybinding';
 import { getCachedEinkRefreshSupported, refreshEinkScreen } from '@/utils/bridge';
-import { isTauriAppPlatform } from '@/services/environment';
-import { tauriGetWindowLogicalPosition } from '@/utils/window';
 import { getReadingRulerMoveDirection } from '../utils/readingRuler';
 import { isPageOverflowing } from '../utils/pageOverflow';
+import { isDragPastPanEdge } from '../utils/turnGestureArena';
+import { hasReaderControlsOverlay, subscribeReaderOverlays } from '../utils/readerOverlay';
 import { useTouchInterceptor } from './useTouchInterceptor';
 
 export type ScrollSource = 'touch' | 'mouse';
@@ -30,6 +30,28 @@ const swapLeftRight = (side: PaginationSide) => {
   if (side === 'left') return 'right';
   if (side === 'right') return 'left';
   return side;
+};
+
+// Zones are measured on the reader container, not the window, so a click on the
+// page and one on the blank space beside or below it land in the same band.
+const getClickZone = (clientX: number, viewRect: DOMRect, columnCount: number) => {
+  const zoneWidth = viewRect.width / columnCount;
+  const column = Math.max(
+    0,
+    Math.min(Math.floor((clientX - viewRect.left) / zoneWidth), columnCount - 1),
+  );
+  const zoneStartX = viewRect.left + column * zoneWidth;
+  return { zoneStartX, zoneCenterX: zoneStartX + zoneWidth / 2, zoneWidth };
+};
+
+// The middle 25% of a zone toggles the bars; the outer bands turn the page.
+const isCenterZone = (clientX: number, zoneStartX: number, zoneWidth: number) =>
+  clientX >= zoneStartX + zoneWidth * 0.375 && clientX <= zoneStartX + zoneWidth * 0.625;
+
+const resolveTurnSide = (viewSettings: ViewSettings, forward: boolean): PaginationSide => {
+  if (viewSettings.fullscreenClickArea) return 'down';
+  if (forward) return viewSettings.swapClickArea ? 'left' : 'right';
+  return viewSettings.swapClickArea ? 'right' : 'left';
 };
 
 const isPanningView = (view: FoliateView | null, viewSettings: ViewSettings | null | undefined) => {
@@ -46,6 +68,16 @@ const hasHorizontalPanning = (
 ) => {
   if (!view || !viewSettings) return false;
   return isPanningView(view, viewSettings) && view.isOverflowX();
+};
+
+// Zoom a fixed-layout page and keep the saved setting in step, as a pinch does.
+export const setFixedLayoutZoom = (bookKey: string, view: FoliateView, zoomLevel: number) => {
+  const { getViewSettings, setViewSettings } = useReaderStore.getState();
+  const viewSettings = getViewSettings(bookKey);
+  if (!viewSettings || viewSettings.zoomLevel === zoomLevel) return;
+  view.renderer.setAttribute('scale-factor', zoomLevel);
+  viewSettings.zoomLevel = zoomLevel;
+  setViewSettings(bookKey, viewSettings);
 };
 
 export const hasVerticalPanning = (
@@ -274,7 +306,7 @@ export const usePagination = (
   containerRef: React.RefObject<HTMLDivElement | null>,
 ) => {
   const { appService } = useEnv();
-  const { getBookData } = useBookDataStore();
+  const getBookData = useBookDataStore((s) => s.getBookData);
   const { getViewSettings, getViewState } = useReaderStore();
   const { hoveredBookKey, setHoveredBookKey } = useReaderStore();
   const {
@@ -287,6 +319,13 @@ export const usePagination = (
   // Reactive subscription: drives the effect dependency array below. The
   // handlers themselves re-read via getState() to avoid stale closures.
   const hardwarePageTurner = useSettingsStore((s) => s.settings.hardwarePageTurner);
+  const isSettingsDialogOpen = useSettingsStore((s) => s.isSettingsDialogOpen);
+  const overlayOpen = useSyncExternalStore(
+    subscribeReaderOverlays,
+    hasReaderControlsOverlay,
+    () => false,
+  );
+  const readerControlsOpen = !!hoveredBookKey || isSettingsDialogOpen || overlayOpen;
   // While this book's TTS is actively playing, the volume keys must control the
   // system volume instead of flipping pages (#4691). A paused or stopped session
   // hands them back to the page-flip interception. Safe on iOS because the
@@ -297,6 +336,9 @@ export const usePagination = (
   // the ttsPlaying state directly without going stale. This ref mirrors it for
   // the volume-key page-flip guard.
   const ttsPlayingRef = useRef(false);
+  // Gate hardware volume-key repeats while a previous volume-triggered turn is
+  // still animating so releasing a held button stops turning right away.
+  const volumeTurnInFlightRef = useRef(false);
 
   const handlePageFlip = async (
     msg: MessageEvent | CustomEvent | React.MouseEvent<HTMLDivElement, MouseEvent>,
@@ -318,23 +360,10 @@ export const usePagination = (
         if (msg.data.type === 'iframe-single-click') {
           const viewElement = containerRef.current;
           if (viewElement) {
-            const { screenX } = msg.data;
+            // The click's point in this window, as a click beside the page
+            // reports it, so both resolve through the same zones (#8116).
             const viewRect = viewElement.getBoundingClientRect();
-            let windowStartX;
-            // Currently for tauri APP the window.screenX is always 0
-            if (isTauriAppPlatform()) {
-              if (appService?.isMobile) {
-                windowStartX = 0;
-              } else {
-                const windowPosition = (await tauriGetWindowLogicalPosition()) as {
-                  x: number;
-                  y: number;
-                };
-                windowStartX = windowPosition.x;
-              }
-            } else {
-              windowStartX = window.screenX;
-            }
+            const clientX: number = msg.data.windowX;
             // A page-filling image or table in a two-page spread fills only its
             // column, so the zones are measured on that column; the spread's
             // own center falls on the gutter (#6745).
@@ -342,24 +371,18 @@ export const usePagination = (
               msg.data.media && !bookData.isFixedLayout && !viewSettings.vertical
                 ? (viewRef.current?.renderer.columnCount ?? 1)
                 : 1;
-            const zoneWidth = viewRect.width / columnCount;
-            const viewStartX = windowStartX + viewRect.left;
-            const column = Math.floor((screenX - viewStartX) / zoneWidth);
-            const zoneStartX =
-              viewStartX + Math.max(0, Math.min(column, columnCount - 1)) * zoneWidth;
-            const zoneCenterX = zoneStartX + zoneWidth / 2;
+            const { zoneStartX, zoneCenterX, zoneWidth } = getClickZone(
+              clientX,
+              viewRect,
+              columnCount,
+            );
             const consumed = eventDispatcher.dispatchSync('iframe-single-click', {
               bookKey,
               windowX: msg.data.windowX,
               windowY: msg.data.windowY,
             });
             if (!consumed) {
-              const centerStartX = zoneStartX + zoneWidth * 0.375;
-              const centerEndX = zoneStartX + zoneWidth * 0.625;
-              if (
-                viewSettings.disableClick! ||
-                (screenX >= centerStartX && screenX <= centerEndX)
-              ) {
+              if (viewSettings.disableClick || isCenterZone(clientX, zoneStartX, zoneWidth)) {
                 // A page-filling image/table leaves nowhere else to tap for
                 // its viewer, so the center opens it (#6424). Only media
                 // from the reader's own handlers, which post from this window.
@@ -388,18 +411,7 @@ export const usePagination = (
                 return;
               }
 
-              const side: PaginationSide =
-                screenX >= zoneCenterX
-                  ? viewSettings.fullscreenClickArea
-                    ? 'down'
-                    : viewSettings.swapClickArea
-                      ? 'left'
-                      : 'right'
-                  : viewSettings.fullscreenClickArea
-                    ? 'down'
-                    : viewSettings.swapClickArea
-                      ? 'right'
-                      : 'left';
+              const side = resolveTurnSide(viewSettings, clientX >= zoneCenterX);
 
               if (viewSettings.readingRulerEnabled && dispatchReadingRulerMove(side)) {
                 return;
@@ -439,55 +451,85 @@ export const usePagination = (
       }
     } else if (msg instanceof CustomEvent) {
       const viewSettings = getViewSettings(bookKey);
-      // While TTS is playing, volume keys control the volume, not pagination.
-      // The native layer still forwards the key here (iOS via a lingering KVO,
-      // Android calls onNativeKeyDown unconditionally), so guard it here too.
+      // Native volume events can still arrive after interception is released.
+      // Read current controls state here: this listener is registered once.
       if (
         msg.type === 'native-key-down' &&
         viewSettings?.volumeKeysToFlip &&
-        !ttsPlayingRef.current
+        !ttsPlayingRef.current &&
+        !useReaderStore.getState().hoveredBookKey &&
+        !useSettingsStore.getState().isSettingsDialogOpen &&
+        !hasReaderControlsOverlay()
       ) {
         const { keyName } = msg.detail;
         setHoveredBookKey('');
+        if (
+          viewSettings.paragraphMode?.enabled &&
+          (keyName === 'VolumeUp' || keyName === 'VolumeDown')
+        ) {
+          eventDispatcher.dispatch(keyName === 'VolumeUp' ? 'paragraph-prev' : 'paragraph-next', {
+            bookKey,
+          });
+          return;
+        }
+        const runVolumeTurn = (side: 'up' | 'down') => {
+          if (volumeTurnInFlightRef.current) return;
+          const nav = viewPagination(viewRef.current, viewSettings, side);
+          if (nav && typeof (nav as Promise<unknown>).finally === 'function') {
+            volumeTurnInFlightRef.current = true;
+            void Promise.resolve(nav)
+              .catch(() => {})
+              .finally(() => {
+                volumeTurnInFlightRef.current = false;
+              });
+          }
+        };
         if (keyName === 'VolumeUp') {
           if (viewSettings.readingRulerEnabled && dispatchReadingRulerMove('up')) {
             return;
           }
-          viewPagination(viewRef.current, viewSettings, 'up');
+          runVolumeTurn('up');
         } else if (keyName === 'VolumeDown') {
           if (viewSettings.readingRulerEnabled && dispatchReadingRulerMove('down')) {
             return;
           }
-          viewPagination(viewRef.current, viewSettings, 'down');
+          runVolumeTurn('down');
         }
       }
-    } else {
-      if (msg.type === 'click') {
-        const { clientX } = msg;
-        // A click beside the page lands here, outside the page iframes. Like a
-        // click on the page, it dismisses the selection toolbar first instead
-        // of turning the page under it (#6958).
-        if (
-          eventDispatcher.dispatchSync('iframe-single-click', {
-            bookKey,
-            windowX: clientX,
-            windowY: msg.clientY,
-          })
-        ) {
-          return;
-        }
-        const width = window.innerWidth;
-        const leftThreshold = width * 0.5;
-        const rightThreshold = width * 0.5;
-        const viewSettings = getViewSettings(bookKey);
-        if (!viewSettings?.disableClick) {
-          if (clientX < leftThreshold) {
-            viewPagination(viewRef.current, viewSettings, 'left');
-          } else if (clientX > rightThreshold) {
-            viewPagination(viewRef.current, viewSettings, 'right');
-          }
-        }
+    } else if (msg.type === 'click') {
+      const { clientX } = msg;
+      // A click beside or below the page lands here, outside the page iframes.
+      // Like a click on the page, it dismisses the selection toolbar first
+      // instead of turning the page under it (#6958), and it resolves through
+      // the same zones: a short section in Single Section Scroll leaves the
+      // lower viewport outside every iframe, and the middle band must still
+      // toggle the bars there (#8116).
+      if (
+        eventDispatcher.dispatchSync('iframe-single-click', {
+          bookKey,
+          windowX: clientX,
+          windowY: msg.clientY,
+        })
+      ) {
+        return;
       }
+      const viewSettings = getViewSettings(bookKey);
+      const viewRect = containerRef.current?.getBoundingClientRect();
+      if (!viewSettings || !viewRect) return;
+      const { zoneStartX, zoneCenterX, zoneWidth } = getClickZone(clientX, viewRect, 1);
+      if (viewSettings.disableClick || isCenterZone(clientX, zoneStartX, zoneWidth)) {
+        setHoveredBookKey(hoveredBookKey ? null : bookKey);
+        return;
+      }
+      if (hoveredBookKey) {
+        setHoveredBookKey(null);
+        return;
+      }
+      const side = resolveTurnSide(viewSettings, clientX >= zoneCenterX);
+      if (viewSettings.readingRulerEnabled && dispatchReadingRulerMove(side)) {
+        return;
+      }
+      viewPagination(viewRef.current, viewSettings, side);
     }
   };
 
@@ -626,21 +668,27 @@ export const usePagination = (
     };
   }, [bookKey]);
 
+  useEffect(() => {
+    volumeTurnInFlightRef.current = false;
+    return () => {
+      volumeTurnInFlightRef.current = false;
+    };
+  }, [bookKey]);
+
   // Volume-key page-flip interception (mobile only). Acquired only while the
-  // setting is on and TTS isn't playing; the matching release on re-run/unmount
+  // setting is on, controls are hidden and TTS is idle; release on re-run/unmount
   // keeps the reference count balanced.
+  const volumeKeysToFlip = !!getViewSettings(bookKey)?.volumeKeysToFlip;
   useEffect(() => {
     if (!appService?.isMobileApp) return;
-
-    const viewSettings = getViewSettings(bookKey);
-    if (!viewSettings?.volumeKeysToFlip || ttsPlaying) return;
+    if (!volumeKeysToFlip || ttsPlaying || readerControlsOpen) return;
 
     acquireVolumeKeyInterception();
     return () => {
       releaseVolumeKeyInterception();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ttsPlaying]);
+  }, [volumeKeysToFlip, ttsPlaying, readerControlsOpen]);
 
   // Hardware page turner: native-key + DOM-key listeners and native
   // media-key interception, re-evaluated whenever the setting changes.
@@ -691,21 +739,43 @@ export const usePagination = (
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hardwarePageTurner]);
 
+  // Horizontal pan of a zoomed page when the current touch began (see below);
+  // undefined when this interceptor did not see the touch start.
+  const swipeStartPanXRef = useRef<number | null | undefined>(undefined);
+
   // Touch swipe page flip for fixed-layout books — registered as a touch interceptor
   // so it participates in the priority-based consumption chain.
   useTouchInterceptor(
     `swipe-flip-${bookKey}`,
     (bk, detail) => {
-      if (bk !== bookKey || detail.phase !== 'end') return false;
+      if (bk !== bookKey) return false;
+      if (detail.phase === 'start') {
+        swipeStartPanXRef.current = viewRef.current?.renderer.panX ?? null;
+        return false;
+      }
+      if (detail.phase !== 'end') return false;
+      const startPanX = swipeStartPanXRef.current;
+      swipeStartPanXRef.current = undefined;
       const bookData = getBookData(bookKey);
       const viewSettings = getViewSettings(bookKey);
       if (!bookData?.isFixedLayout || viewSettings?.scrolled) return false;
       if (viewSettings?.disableSwipe) return false;
-      if (isPanningView(viewRef.current, viewSettings)) return false;
 
       const { deltaX, deltaY, deltaT } = detail;
+      // A zoomed page pans under a drag, unless it is pulled past its edge.
+      const panning = isPanningView(viewRef.current, viewSettings);
+      if (panning) {
+        if (startPanX === undefined || !isDragPastPanEdge(startPanX, deltaX)) return false;
+      }
       const vx = Math.abs(deltaX / (deltaT || 1));
       if (Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(deltaX) > 30 && vx > 0.2) {
+        // Like Photos, the page turned to opens at 100% zoom. A swipe at the
+        // book's first or last page turns nowhere and keeps the zoom.
+        const view = viewRef.current;
+        const forward = viewSettings?.rtl ? deltaX > 0 : deltaX < 0;
+        if (panning && view && !(forward ? view.renderer.atEnd : view.renderer.atStart)) {
+          setFixedLayoutZoom(bookKey, view, 100);
+        }
         viewPagination(viewRef.current, viewSettings, deltaX > 0 ? 'left' : 'right');
         return true;
       }

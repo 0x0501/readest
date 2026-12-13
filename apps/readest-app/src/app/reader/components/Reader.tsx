@@ -16,7 +16,7 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useDeviceControlStore } from '@/store/deviceStore';
 import { useScreenWakeLock } from '@/hooks/useScreenWakeLock';
 import { useScreenBrightness } from '@/app/reader/hooks/useScreenBrightness';
-import { useTransferQueue } from '@/hooks/useTransferQueue';
+import { useTransferManager } from '@/hooks/useTransferQueue';
 import { useReplicaPull } from '@/hooks/useReplicaPull';
 import { eventDispatcher } from '@/utils/event';
 import { interceptWindowOpen } from '@/utils/open';
@@ -24,6 +24,8 @@ import { mountAdditionalFonts } from '@/styles/fonts';
 import { isTauriAppPlatform } from '@/services/environment';
 import { getSysFontsList, setSystemUIVisibility } from '@/utils/bridge';
 import { AboutWindow } from '@/components/AboutWindow';
+import ReadingStatsDialog from '@/components/stats/ReadingStatsDialog';
+import { VocabularyDialog } from '@/components/vocabulary/VocabularyDialog';
 import { KeyboardShortcutsHelp } from '@/components/KeyboardShortcutsHelp';
 import { UpdaterWindow } from '@/components/UpdaterWindow';
 import { ProofreadRulesManager } from './ProofreadRules';
@@ -75,7 +77,7 @@ const Reader: React.FC<{ ids?: string }> = ({ ids }) => {
   });
   useScreenWakeLock(settings.screenWakeLock, appService?.hasWindow, appService?.isIOSApp);
   useScreenBrightness();
-  useTransferQueue(libraryLoaded, 5000);
+  useTransferManager(libraryLoaded, 5000);
   // Reader needs dictionaries for word-lookup, fonts for rendering, and
   // textures for the page background. Mounted here (not in the app-
   // router page wrapper) so the web pages-router entry at
@@ -156,16 +158,23 @@ const Reader: React.FC<{ ids?: string }> = ({ ids }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hoveredBookKey]);
 
+  const isWebPwa = appService?.appPlatform === 'web' && appService.hasSafeAreaInset;
+
   return libraryLoaded && settings.globalReadSettings ? (
     <div
       className={clsx(
         'reader-page bg-base-100 text-base-content full-height select-none overflow-hidden',
+        isWebPwa && 'fixed inset-0',
         appService?.hasRoundedWindow && isRoundedWindow && 'window-border rounded-window',
       )}
     >
-      <Suspense fallback={<div className='full-height'></div>}>
+      <Suspense
+        fallback={<div className={clsx('full-height bg-base-100', isWebPwa && 'fixed inset-0')} />}
+      >
         <ReaderContent ids={ids} settings={settings} />
         <AboutWindow />
+        <ReadingStatsDialog />
+        <VocabularyDialog />
         <KeyboardShortcutsHelp />
         <UpdaterWindow />
         <ProofreadRulesManager />
@@ -173,7 +182,7 @@ const Reader: React.FC<{ ids?: string }> = ({ ids }) => {
       </Suspense>
     </div>
   ) : (
-    <div className='full-height bg-base-100'></div>
+    <div className={clsx('full-height bg-base-100', isWebPwa && 'fixed inset-0')}></div>
   );
 };
 

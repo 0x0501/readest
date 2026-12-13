@@ -1,3 +1,25 @@
+// The default gaps live here, in a module with no imports, because
+// services/constants.ts needs them for the default view settings and every
+// server API route imports constants.ts: taking them from TTSController or
+// BufferedTTSClient loaded the whole TTS engine on each cold Worker start.
+
+// Natural pause between sentences at 1.0x, replacing the silence Edge bakes
+// into every utterance: measured at ~0.18s leading and ~0.8s trailing, so ~1s
+// of dead air per sentence if it is played as-is (see #5414). The rate scaling
+// happens once, before the value reaches BufferedTTSClient (see
+// scaleGapForRate); what arrives there is wall-clock seconds of silence. Note
+// the native path only cuts the trailing silence, so its audible gap also
+// carries the next utterance's ~0.18s of leading silence.
+export const DEFAULT_SENTENCE_GAP_SEC = 0.15;
+
+// Silence inserted between paragraphs when auto-advancing during continuous
+// playback. The synthesized voices get it (scheduled as silence, or slept by
+// TTSController's #delayParagraphGap): their next paragraph is often already
+// synthesized, so the transition would otherwise read as no pause at all.
+// Recorded narration keeps its narrator's pauses, and a system voice's own
+// start-up time per utterance is already a pause (#8037).
+export const DEFAULT_PARAGRAPH_GAP_SEC = 0.3;
+
 // The one place a TTS pause is scaled for the playback rate.
 //
 // Pauses have to shrink as the voice speeds up or they dominate the reading,

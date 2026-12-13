@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { deleteBook, uploadBook } from '@/services/cloudService';
 import { Book, BookFormat } from '@/types/book';
@@ -218,6 +219,17 @@ describe('cloudService', () => {
         await deleteBook(mockFs, book, 'purge');
 
         expect(mockFs.removeDir).toHaveBeenCalledWith(`tts-cache/${book.hash}`, 'Cache', true);
+      });
+
+      test('removes the book’s synced translation batches', async () => {
+        const book = createMockBook();
+        await deleteBook(mockFs, book, 'purge');
+
+        expect(mockFs.removeDir).toHaveBeenCalledWith(
+          `book-translations/${book.hash}`,
+          'Cache',
+          true,
+        );
       });
 
       test('does not remove the managed book file individually (the dir wipe covers it)', async () => {

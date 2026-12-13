@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, ilike, isNotNull, isNull, lt, or } from 'drizzle-orm';
+import { and, desc, eq, gt, ilike, inArray, isNotNull, isNull, lt, or } from 'drizzle-orm';
 import type { Db } from '@/libs/db';
 import { schema } from '@/libs/db';
 
@@ -262,7 +262,9 @@ export const linkedBookHash = async (db: Db, userId: string, document: string) =
   return row?.bookHash ?? null;
 };
 
-export const findLinkCandidates = (db: Db, userId: string, document: string, pattern: string) =>
+// The user's EPUBs and Audiobookshelf entries titled like `pattern` (and the
+// book with id `document`, when given).
+export const findLinkCandidates = (db: Db, userId: string, pattern: string, document?: string) =>
   db
     .select({
       book_hash: schema.books.bookHash,
@@ -270,18 +272,59 @@ export const findLinkCandidates = (db: Db, userId: string, document: string, pat
       source_title: schema.books.sourceTitle,
       author: schema.books.author,
       updated_at: schema.books.updatedAt,
+      format: schema.books.format,
+      metadata: schema.books.metadata,
     })
     .from(schema.books)
     .where(
       and(
         eq(schema.books.userId, userId),
-        eq(schema.books.format, 'EPUB'),
+        inArray(schema.books.format, ['EPUB', 'ABS']),
         isNull(schema.books.deletedAt),
         or(
-          eq(schema.books.bookHash, document),
+          document ? eq(schema.books.bookHash, document) : undefined,
           ilike(schema.books.sourceTitle, pattern),
           ilike(schema.books.title, pattern),
         ),
+      ),
+    );
+
+export const hasBook = async (db: Db, userId: string, bookHash: string) => {
+  const [row] = await db
+    .select({ bookHash: schema.books.bookHash })
+    .from(schema.books)
+    .where(and(eq(schema.books.userId, userId), eq(schema.books.bookHash, bookHash)))
+    .limit(1);
+  return !!row;
+};
+
+/** The user's live books imported with a recorded file name. */
+export const booksWithFilename = (db: Db, userId: string) =>
+  db
+    .select({
+      book_hash: schema.books.bookHash,
+      original_filename: schema.books.originalFilename,
+      updated_at: schema.books.updatedAt,
+    })
+    .from(schema.books)
+    .where(
+      and(
+        eq(schema.books.userId, userId),
+        isNotNull(schema.books.originalFilename),
+        isNull(schema.books.deletedAt),
+      ),
+    );
+
+/** Moves the clippings a reader saved under its copy's id onto the library book. */
+export const moveCrosspointNotes = (db: Db, userId: string, document: string, bookHash: string) =>
+  db
+    .update(schema.bookNotes)
+    .set({ bookHash, updatedAt: new Date().toISOString() })
+    .where(
+      and(
+        eq(schema.bookNotes.userId, userId),
+        eq(schema.bookNotes.bookHash, document),
+        isNotNull(schema.bookNotes.crosspoint),
       ),
     );
 

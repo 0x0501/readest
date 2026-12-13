@@ -16,9 +16,13 @@ const isInteractiveTarget = (target: EventTarget | null): boolean => {
   return !!element?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(element?.tagName ?? '');
 };
 
+// Enter and Space activate a button or link, native or ARIA (a sidebar row is
+// an `li role="button"`), and must not also run a reader shortcut.
 const isNativeActivation = (event: KeyboardEvent): boolean => {
   const target = event.target as HTMLElement | null;
-  return /^(A|BUTTON)$/.test(target?.tagName ?? '') && (event.key === 'Enter' || event.key === ' ');
+  const isButton =
+    /^(A|BUTTON)$/.test(target?.tagName ?? '') || target?.getAttribute?.('role') === 'button';
+  return isButton && (event.key === 'Enter' || event.key === ' ');
 };
 
 const useShortcuts = (
@@ -77,9 +81,13 @@ const useShortcuts = (
   const unifiedHandleKeyDown = (event: KeyboardEvent | MessageEvent) => {
     if (document.querySelector('[data-shortcut-recording="true"]')) return;
 
-    // Check if the focus is on an input, textarea, or contenteditable element
+    // Check if the key is typed in an input, textarea, or contenteditable
+    // element: the focused one, or the one it was typed in, which its own
+    // handler may already have removed (the vim find line on Enter).
     const activeElement = document.activeElement as HTMLElement | null;
-    const isInteractiveElement = isInteractiveTarget(activeElement);
+    const isInteractiveElement =
+      isInteractiveTarget(activeElement) ||
+      (event instanceof KeyboardEvent && isInteractiveTarget(event.target));
     const iframeInteractiveTarget =
       event instanceof MessageEvent &&
       event.data?.type === 'iframe-keydown' &&
@@ -171,6 +179,20 @@ const useShortcuts = (
     return processKeyEvent(eventLike, message);
   };
 
+  // A button standing in for a key (MEDIA_HIGHLIGHT_KEY), naming the book it
+  // acts on.
+  const handleShortcutButton = (customEvent: CustomEvent) => {
+    if (document.querySelector('[data-shortcut-recording="true"]')) return;
+    const { key, bookKey } = customEvent.detail as { key: string; bookKey?: string };
+    const message = new MessageEvent('shortcut-button', {
+      data: { type: 'shortcut-button', bookKey },
+    });
+    processKeyEvent(
+      { key, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false },
+      message,
+    );
+  };
+
   const handleIframeKeyDown = (customEvent: CustomEvent) => {
     const detail = customEvent.detail as { bookKey?: string; event?: KeyboardEvent } | undefined;
     if (!detail?.event) return false;
@@ -212,6 +234,7 @@ const useShortcuts = (
     window.addEventListener('mouseup', handleMouseUp);
     eventDispatcher.onSync('iframe-shortcut-mouseup', handleIframeMouseUp);
     eventDispatcher.onSync('iframe-shortcut-keydown', handleIframeKeyDown);
+    eventDispatcher.on('shortcut-button', handleShortcutButton);
 
     return () => {
       window.removeEventListener('keydown', unifiedHandleKeyDown, options.capture);
@@ -219,6 +242,7 @@ const useShortcuts = (
       window.removeEventListener('mouseup', handleMouseUp);
       eventDispatcher.offSync('iframe-shortcut-mouseup', handleIframeMouseUp);
       eventDispatcher.offSync('iframe-shortcut-keydown', handleIframeKeyDown);
+      eventDispatcher.off('shortcut-button', handleShortcutButton);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [

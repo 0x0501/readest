@@ -15,6 +15,7 @@ import type { AppService } from '@/types/system';
 import { parseAbsFilePath } from '@/utils/audiobook';
 import { eventDispatcher } from '@/utils/event';
 import SubPageHeader from '../SubPageHeader';
+import { useSettingsSubPageBack } from '../settingsSubPageBack';
 import { BoxedList, NavigationRow, SectionTitle, SettingsSwitchRow, Tips } from '../primitives';
 import { allowsSelfSignedCert } from '@/utils/tls';
 import SelfSignedCertSwitch from './SelfSignedCertSwitch';
@@ -167,7 +168,8 @@ const ABSForm: React.FC<ABSFormProps> = ({ onBack }) => {
                   id='abs-server-url'
                   type='text'
                   placeholder='http://audiobookshelf.local:13378'
-                  className='input eink-bordered h-11 w-full text-sm focus:outline-hidden'
+                  dir='ltr'
+                  className='input eink-bordered settings-content h-11 w-full focus:outline-hidden rtl:text-right'
                   spellCheck='false'
                   value={url}
                   onChange={(e) => {
@@ -190,7 +192,7 @@ const ABSForm: React.FC<ABSFormProps> = ({ onBack }) => {
                   id='abs-username'
                   type='text'
                   placeholder={_('Your Username')}
-                  className='input eink-bordered h-11 w-full text-sm focus:outline-hidden'
+                  className='input eink-bordered settings-content h-11 w-full focus:outline-hidden'
                   spellCheck='false'
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
@@ -206,7 +208,7 @@ const ABSForm: React.FC<ABSFormProps> = ({ onBack }) => {
                   id='abs-password'
                   type='password'
                   placeholder={_('Your Password')}
-                  className='input eink-bordered h-11 w-full text-sm focus:outline-hidden'
+                  className='input eink-bordered settings-content h-11 w-full focus:outline-hidden'
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   autoComplete='current-password'
@@ -276,6 +278,9 @@ const ABSServerDetail: React.FC<ABSServerDetailProps> = ({
   onRemoved,
 }) => {
   const _ = useTranslation();
+  // Escape / Android Back goes back to the server list, not out of Settings.
+  // The page's SubPageHeader registered first, so this level sits on top of it.
+  useSettingsSubPageBack(onBack);
   const [name, setName] = useState(server.name);
   const [libraries, setLibraries] = useState<ABSLibrary[] | null>(null);
   const [libError, setLibError] = useState('');
@@ -393,7 +398,7 @@ const ABSServerDetail: React.FC<ABSServerDetailProps> = ({
         <input
           id='abs-server-name'
           type='text'
-          className='input eink-bordered h-11 w-full text-sm focus:outline-hidden'
+          className='input eink-bordered settings-content h-11 w-full focus:outline-hidden'
           value={name}
           onChange={(e) => setName(e.target.value)}
           onBlur={handleNameBlur}
@@ -407,7 +412,8 @@ const ABSServerDetail: React.FC<ABSServerDetailProps> = ({
         <input
           type='text'
           disabled
-          className='input eink-bordered h-11 w-full text-sm opacity-70'
+          dir='ltr'
+          className='input eink-bordered settings-content h-11 w-full opacity-70 rtl:text-right'
           value={server.url}
         />
       </div>

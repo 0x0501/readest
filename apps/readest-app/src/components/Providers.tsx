@@ -14,11 +14,12 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useCustomTextureStore } from '@/store/customTextureStore';
 import { useSafeAreaInsets } from '@/hooks/useSafeAreaInsets';
 import { useSettingsSync } from '@/hooks/useSettingsSync';
+import { useSystemSelectionMenu } from '@/hooks/useSystemSelectionMenu';
 import { useDefaultIconSize } from '@/hooks/useResponsiveSize';
 import { useBackgroundTexture } from '@/hooks/useBackgroundTexture';
 import { useEinkMode } from '@/hooks/useEinkMode';
 import { getLocale } from '@/utils/misc';
-import { getDirFromUILanguage } from '@/utils/rtl';
+import { getDirFromLanguage } from '@/utils/rtl';
 import { getAndroidPatchedViewportContent } from '@/utils/viewport';
 import { getLibraryViewSettings } from '@/helpers/settings';
 import { DropdownProvider } from '@/context/DropdownContext';
@@ -26,7 +27,6 @@ import { CommandPaletteProvider, CommandPalette } from '@/components/command-pal
 import AtmosphereOverlay from '@/components/AtmosphereOverlay';
 import AppLockScreen from '@/components/AppLockScreen';
 import CarMediaLibraryBridge from '@/components/CarMediaLibraryBridge';
-import FileSyncReport from '@/components/FileSyncReport';
 import AppLockDialog from '@/components/settings/AppLockDialog';
 import PassphrasePrompt from '@/components/PassphrasePrompt';
 import { upgradeToKeychainIfAvailable } from '@/libs/crypto/passphrase';
@@ -47,17 +47,16 @@ const Providers = ({ children }: { children: React.ReactNode }) => {
   const iconSize = useDefaultIconSize();
   useSafeAreaInsets(); // Initialize safe area insets
   useSettingsSync(); // Adopt global settings broadcast by other windows (#4580)
+  useSystemSelectionMenu(); // Let iOS copy selected app text (#8045)
 
   useEffect(() => {
     const handlerLanguageChanged = (lng: string) => {
+      // getDirFromLanguage gives 'auto' for LTR languages; the root needs a
+      // fixed 'ltr', or the first strong character on the page picks it.
+      const dir = getDirFromLanguage(lng) === 'rtl' ? 'rtl' : 'ltr';
       document.documentElement.lang = lng;
-      // Set RTL class on document for targeted styling without affecting layout
-      const dir = getDirFromUILanguage();
-      if (dir === 'rtl') {
-        document.documentElement.classList.add('ui-rtl');
-      } else {
-        document.documentElement.classList.remove('ui-rtl');
-      }
+      document.documentElement.dir = dir;
+      document.documentElement.classList.toggle('ui-rtl', dir === 'rtl');
     };
 
     const locale = getLocale();
@@ -184,7 +183,6 @@ const Providers = ({ children }: { children: React.ReactNode }) => {
                 <CommandPalette />
                 <AtmosphereOverlay />
                 <PassphrasePrompt />
-                {!appShellHidden && <FileSyncReport />}
                 <WindowResizeHandles />
               </div>
               <AppLockDialog />

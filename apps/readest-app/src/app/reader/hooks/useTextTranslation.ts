@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef } from 'react';
 import { FoliateView } from '@/types/view';
 import { UseTranslatorOptions } from '@/services/translators';
 import { useReaderStore } from '@/store/readerStore';
@@ -9,6 +9,7 @@ import { useTranslation } from '@/hooks/useTranslation';
 import { eventDispatcher } from '@/utils/event';
 import { walkTextNodes } from '@/utils/walk';
 import { debounce } from '@/utils/debounce';
+import { isSameLang } from '@/utils/lang';
 import { getLocale } from '@/utils/misc';
 import { getDirFromLanguage } from '@/utils/rtl';
 import { getTranslators } from '@/services/translators';
@@ -17,7 +18,8 @@ import {
   sanitizeTranslatedMarkup,
   splitMarkupIntoChunks,
 } from '@/app/reader/utils/translationMarkup';
-import { splitTextIntoChunks } from '@/services/translators/utils';
+import { keepScrolledPosition } from '@/app/reader/utils/keepScrolledPosition';
+import { resolveTargetLang, splitTextIntoSentenceChunks } from '@/services/translators/utils';
 
 /**
  * Markup inflates the payload and the provider's length cap counts the tags,
@@ -75,6 +77,9 @@ export const createTranslationTargetNode = ({
 
   if (content) {
     wrapper.appendChild(content);
+    // Unwrapped tags and joined chunks leave adjacent text nodes, which split
+    // a word for selection and Word Lens.
+    wrapper.normalize();
   } else {
     wrapper.appendChild(document.createTextNode(translatedText ?? ''));
   }
@@ -208,11 +213,16 @@ export function useTextTranslation(
   // readerProgressStore only.
   const progress = useBookProgress(bookKey);
 
-  const enabled = useRef(viewSettings?.translationEnabled);
-  const [provider, setProvider] = useState(viewSettings?.translationProvider);
-  const [targetLang, setTargetLang] = useState(viewSettings?.translateTargetLang);
-  const [promptId, setPromptId] = useState(viewSettings?.translationPromptId);
+  const provider = viewSettings?.translationProvider;
   const book = useBookDataStore((s) => s.getBookData(bookKey)?.book);
+  const targetLang = resolveTargetLang(viewSettings?.translateTargetLang, book);
+  // A book is not translated into its own language: Translate To can be changed
+  // to it while translation is on, and back.
+  const translationEnabled =
+    !!viewSettings?.translationEnabled &&
+    !isSameLang(book?.primaryLanguage, targetLang || getLocale());
+  const enabled = useRef(translationEnabled);
+  const promptId = viewSettings?.translationPromptId;
   const showTranslateSourceRef = useRef(viewSettings?.showTranslateSource);
 
   const { translate, translator } = useTranslator({
@@ -221,43 +231,88 @@ export function useTextTranslation(
     promptId,
     bookTitle: book?.title,
     bookAuthor: book?.author,
+    bookHash: book?.hash,
   } as UseTranslatorOptions);
 
-  const translateRef = useRef(translate);
   // `translationProvider` is a loose string in settings, so match by name
   // rather than narrowing to TranslatorName.
   const translatorPreservesMarkup = !!getTranslators().find(
     (translator) => translator.name === provider,
   )?.preservesMarkup;
+  const translationRef = useRef({
+    translate,
+    provider,
+    targetLang,
+    promptId,
+    translatorPreservesMarkup,
+  });
   const observerRefs = useRef<IntersectionObserver[]>([]);
   const translatedElements = useRef<HTMLElement[]>([]);
   const allTextNodes = useRef<HTMLElement[]>([]);
   const translationQueue = useRef<HTMLElement[]>([]);
+  const scheduledTranslations = useRef(new Set<HTMLElement>());
   const activeTranslations = useRef(0);
+  // A reset starts a fresh queue while its previous requests can still resolve.
+  const translationGeneration = useRef(0);
   // Read through a ref: the queue drains from observer callbacks created on
   // earlier renders. Batching providers ask for more in-flight paragraphs.
   const maxConcurrentRef = useRef(5);
   maxConcurrentRef.current = translator?.concurrency ?? 5;
-  const pendingDOMUpdates = useRef<Array<() => void>>([]);
+  const pendingDOMUpdates = useRef<Array<[Document, () => void]>>([]);
   const batchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const toggleTranslationVisibility = (visible: boolean) => {
-    translatedElements.current.forEach((element) => {
-      const translationTargets = element.querySelectorAll('.translation-target');
-      translationTargets.forEach((target) => {
-        if (visible) {
-          target.classList.remove('hidden');
-        } else {
-          target.classList.add('hidden');
-        }
-      });
-    });
-  };
+  // A translation can resolve after the hook is gone. Scheduling its DOM work
+  // then would start a fresh 50 ms timer that runs against a torn-down
+  // environment (and, in tests, after the document is gone: `Node is not
+  // defined`), so both the resolve path and the batcher check this first.
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    translateRef.current = translate;
-  }, [translate]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      translationGeneration.current++;
+      // The `[view]` cleanup misses these when translation was off at mount.
+      if (batchTimerRef.current) {
+        clearTimeout(batchTimerRef.current);
+        batchTimerRef.current = null;
+      }
+      observerRefs.current.forEach((observer) => observer.disconnect());
+      observerRefs.current = [];
+      translationQueue.current = [];
+      scheduledTranslations.current = new Set();
+      pendingDOMUpdates.current = [];
+    };
+  }, []);
+
+  // A translation drawn, hidden or removed moves the text after it: run each
+  // section's changes keeping the text in view in place.
+  const changeInPlace = (changes: Array<[Document, () => void]>) => {
+    for (const doc of new Set(changes.map(([doc]) => doc))) {
+      const change = () => changes.forEach(([d, fn]) => d === doc && fn());
+      if (view && 'renderer' in view) keepScrolledPosition(view.renderer, doc, change);
+      else change();
+    }
+  };
+
+  const toggleTranslationVisibility = (visible: boolean) => {
+    changeInPlace(
+      translatedElements.current.map((element) => [
+        element.ownerDocument,
+        () => {
+          const translationTargets = element.querySelectorAll('.translation-target');
+          translationTargets.forEach((target) => {
+            if (visible) {
+              target.classList.remove('hidden');
+            } else {
+              target.classList.add('hidden');
+            }
+          });
+          setSourceVisibility(element, visible ? !!showTranslateSourceRef.current : true);
+        },
+      ]),
+    );
+  };
 
   const hintInitialTranslating = () => {
     setIsLoading(bookKey, true);
@@ -274,7 +329,9 @@ export function useTextTranslation(
   const observeTextNodes = () => {
     if (!view || !enabled.current) return;
 
-    const nodes = resolveTranslationSourceNodes(walkTextNodes(view, ['pre', 'code', 'math']));
+    const nodes = resolveTranslationSourceNodes(
+      walkTextNodes(view, ['pre', 'code', 'math', 'rt', 'rp']),
+    );
     console.log(
       'Observing text nodes for translation:',
       nodes.length,
@@ -286,26 +343,30 @@ export function useTextTranslation(
   };
 
   const updateTranslation = () => {
+    translationGeneration.current++;
     translationQueue.current = [];
+    scheduledTranslations.current = new Set();
     activeTranslations.current = 0;
     if (batchTimerRef.current) {
       clearTimeout(batchTimerRef.current);
       batchTimerRef.current = null;
     }
     pendingDOMUpdates.current = [];
-    translatedElements.current.forEach((element) => {
-      const translationTargets = element.querySelectorAll('.translation-target');
-      translationTargets.forEach((target) => target.remove());
-      // The hidden source wrapper is `display: none`, so a paragraph left with
-      // neither a target nor a visible original renders blank for as long as the
-      // re-translation is in flight, and stays blank if that translation fails.
-      setSourceVisibility(element, true);
-    });
+    changeInPlace(
+      translatedElements.current.map((element) => [
+        element.ownerDocument,
+        () => {
+          const translationTargets = element.querySelectorAll('.translation-target');
+          translationTargets.forEach((target) => target.remove());
+          // The hidden source wrapper is `display: none`, so a paragraph left with
+          // neither a target nor a visible original renders blank for as long as the
+          // re-translation is in flight, and stays blank if that translation fails.
+          setSourceVisibility(element, true);
+        },
+      ]),
+    );
 
     translatedElements.current = [];
-    if (viewSettings?.translationEnabled && view) {
-      recreateTranslationObserver();
-    }
   };
 
   const createTranslationObserver = (document: Document) => {
@@ -332,20 +393,26 @@ export function useTextTranslation(
     if (!enabled.current) return;
     if (el.classList.contains('translation-target')) return;
     if (el.querySelector('.translation-target')) return;
-    if (translationQueue.current.indexOf(el) !== -1) return;
+    if (scheduledTranslations.current.has(el)) return;
+    scheduledTranslations.current.add(el);
     translationQueue.current.push(el);
     drainTranslationQueue();
   };
 
   const drainTranslationQueue = () => {
+    const generation = translationGeneration.current;
     while (
       activeTranslations.current < maxConcurrentRef.current &&
       translationQueue.current.length > 0
     ) {
       const el = translationQueue.current.shift()!;
-      if (el.querySelector('.translation-target') || !enabled.current) continue;
+      if (el.querySelector('.translation-target') || !enabled.current) {
+        scheduledTranslations.current.delete(el);
+        continue;
+      }
       activeTranslations.current++;
-      translateElement(el).finally(() => {
+      translateElement(el, generation).finally(() => {
+        if (generation !== translationGeneration.current) return;
         activeTranslations.current--;
         drainTranslationQueue();
       });
@@ -357,13 +424,13 @@ export function useTextTranslation(
     }
   };
 
-  const batchDOMUpdate = (update: () => void) => {
-    pendingDOMUpdates.current.push(update);
+  const batchDOMUpdate = (doc: Document, update: () => void) => {
+    if (!mountedRef.current) return;
+    pendingDOMUpdates.current.push([doc, update]);
     if (!batchTimerRef.current) {
       batchTimerRef.current = setTimeout(() => {
         batchTimerRef.current = null;
-        const updates = pendingDOMUpdates.current.splice(0);
-        updates.forEach((fn) => fn());
+        changeInPlace(pendingDOMUpdates.current.splice(0));
       }, 50);
     }
   };
@@ -376,34 +443,30 @@ export function useTextTranslation(
     );
   };
 
-  const translateElement = async (el: HTMLElement) => {
-    if (!enabled.current) return;
-    // The payload's text leaves out ruby readings and injected nodes.
-    const payload = extractSourcePayload(el);
-    const text = payload.text.replaceAll('\n', '').trim();
-    if (!text) return;
-
-    if (el.classList.contains('translation-target')) {
-      return;
-    }
-
-    const updateSourceNodes = (element: HTMLElement) => {
-      element.classList.add('translation-source');
-      setSourceVisibility(element, !!showTranslateSourceRef.current);
-    };
-
+  const translateElement = async (el: HTMLElement, generation: number) => {
+    const scheduled = scheduledTranslations.current;
+    let pendingDOMUpdate = false;
     try {
+      if (!enabled.current) return;
+      const { translate, targetLang, translatorPreservesMarkup } = translationRef.current;
+      const payload = extractSourcePayload(el);
+      const text = payload.text.replaceAll('\n', '').trim();
+      if (!text || el.classList.contains('translation-target')) return;
       // Round-trip the paragraph's inline markup when the provider repositions
       // tags for us; otherwise send bare text. Markup is split at run
       // boundaries so a long formatted paragraph still keeps its formatting
-      // instead of falling back — each chunk is well-formed on its own.
+      // instead of falling back — each chunk is well-formed on its own. A run
+      // too long for one chunk is cut between sentences, never at `A. D.` (#8462).
       const markupChunks =
         translatorPreservesMarkup && payload.hasMarkup
-          ? splitMarkupIntoChunks(payload.html, MAX_MARKUP_PAYLOAD_CHARS, splitTextIntoChunks)
+          ? splitMarkupIntoChunks(payload.html, MAX_MARKUP_PAYLOAD_CHARS, (text, max) =>
+              splitTextIntoSentenceChunks(text, max, max),
+            )
           : [];
       const useMarkup = markupChunks.length > 0;
 
-      const translated = await translateRef.current(useMarkup ? markupChunks : [text]);
+      const translated = await translate(useMarkup ? markupChunks : [text]);
+      if (!mountedRef.current || generation !== translationGeneration.current) return;
       const translatedText = translated.join('');
       if (!translatedText || text === translatedText) return;
 
@@ -433,9 +496,12 @@ export function useTextTranslation(
       if (el.querySelector('.translation-target')) {
         return;
       }
-      batchDOMUpdate(() => {
+      pendingDOMUpdate = true;
+      batchDOMUpdate(el.ownerDocument, () => {
+        scheduled.delete(el);
         if (!enabled.current || el.querySelector('.translation-target')) return;
-        updateSourceNodes(el);
+        el.classList.add('translation-source');
+        setSourceVisibility(el, !!showTranslateSourceRef.current);
         el.appendChild(wrapper);
         translatedElements.current.push(el);
         // Translations land long after the section's annotations were drawn, so
@@ -444,6 +510,8 @@ export function useTextTranslation(
       });
     } catch (err) {
       console.warn('Translation failed:', err);
+    } finally {
+      if (!pendingDOMUpdate) scheduled.delete(el);
     }
   };
 
@@ -469,32 +537,43 @@ export function useTextTranslation(
     return { startIndex, endIndex };
   };
 
+  const scheduleTranslationInRange = (range: Range) => {
+    // Indexed across every loaded section, so near a section's end the window
+    // reaches the start of the next one before it is read or shown.
+    const nodes = allTextNodes.current;
+    const { startIndex, endIndex } = findNodeIndicesInRange(range, nodes);
+    if (startIndex === -1) return;
+    const beforeContext = 2;
+    const afterContext = 5;
+    nodes
+      .slice(Math.max(0, startIndex - beforeContext), endIndex + afterContext + 1)
+      .forEach(scheduleTranslation);
+  };
+
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const translateInRange = useCallback(
-    debounce((range: Range) => {
-      const nodes = allTextNodes.current;
-      if (nodes.length === 0) {
-        console.warn('No text nodes available for translation.');
-        return;
-      }
-      const { startIndex, endIndex } = findNodeIndicesInRange(range, nodes);
-      if (startIndex === -1) {
-        console.log('Range not found in text nodes');
-        return;
-      }
-      const beforeContext = 2;
-      const afterContext = 5;
-      const beforeStart = Math.max(0, startIndex - beforeContext);
-      const afterEnd = Math.min(nodes.length - 1, endIndex + afterContext);
-      for (let i = beforeStart; i <= afterEnd; i++) {
-        const node = nodes[i];
-        if (node) {
-          scheduleTranslation(node);
-        }
-      }
-    }, 500),
-    [scheduleTranslation],
-  );
+  const translateInRange = useCallback(debounce(scheduleTranslationInRange, 500), [
+    scheduleTranslationInRange,
+  ]);
+
+  const handlePlaybackPosition = useEffectEvent((event: CustomEvent) => {
+    const detail = event.detail as { bookKey: string; playbackRange?: Range };
+    if (
+      detail.bookKey === bookKey &&
+      enabled.current &&
+      getViewSettings(bookKey)?.ttsReadAloudText !== 'source' &&
+      detail.playbackRange
+    ) {
+      // Audio can run ahead of layout when page following is unavailable.
+      scheduleTranslationInRange(detail.playbackRange);
+    }
+  });
+
+  useEffect(() => {
+    if (!view || !('renderer' in view)) return;
+    const onPosition = (event: CustomEvent) => handlePlaybackPosition(event);
+    eventDispatcher.on('tts-position', onPosition);
+    return () => eventDispatcher.off('tts-position', onPosition);
+  }, [view]);
 
   useEffect(() => {
     if (enabled.current && progress) {
@@ -505,69 +584,78 @@ export function useTextTranslation(
   }, [progress]);
 
   useEffect(() => {
+    const previous = translationRef.current;
+    translationRef.current = {
+      translate,
+      provider,
+      targetLang,
+      promptId,
+      translatorPreservesMarkup,
+    };
     if (!viewSettings) return;
 
-    const enabledChanged = enabled.current !== viewSettings.translationEnabled;
-    const providerChanged = provider !== viewSettings.translationProvider;
-    const targetLangChanged = targetLang !== viewSettings.translateTargetLang;
-    const promptChanged = promptId !== viewSettings.translationPromptId;
+    const enabledChanged = enabled.current !== translationEnabled;
+    const providerChanged = previous.provider !== provider;
+    const targetLangChanged = previous.targetLang !== targetLang;
+    const promptChanged = previous.promptId !== promptId;
     const showTranslateSourceChanged =
       showTranslateSourceRef.current !== viewSettings.showTranslateSource;
 
     if (enabledChanged) {
-      enabled.current = viewSettings.translationEnabled;
-    }
-
-    if (providerChanged) {
-      setProvider(viewSettings.translationProvider);
-    }
-
-    if (targetLangChanged) {
-      setTargetLang(viewSettings.translateTargetLang);
-    }
-
-    if (promptChanged) {
-      setPromptId(viewSettings.translationPromptId);
+      enabled.current = translationEnabled;
     }
 
     if (showTranslateSourceChanged) {
       showTranslateSourceRef.current = viewSettings.showTranslateSource;
     }
 
+    const translationChanged =
+      providerChanged || targetLangChanged || promptChanged || showTranslateSourceChanged;
+    if (translationChanged) updateTranslation();
+
     if (enabledChanged) {
-      toggleTranslationVisibility(viewSettings.translationEnabled);
-      if (enabled.current) {
-        observeTextNodes();
-      }
-    } else if (
-      providerChanged ||
-      targetLangChanged ||
-      promptChanged ||
-      showTranslateSourceChanged
-    ) {
-      updateTranslation();
+      toggleTranslationVisibility(translationEnabled);
+      if (enabled.current) observeTextNodes();
+    } else if (translationChanged && enabled.current && view) {
+      recreateTranslationObserver();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookKey, viewSettings, provider, targetLang, promptId]);
+  }, [
+    bookKey,
+    viewSettings,
+    translationEnabled,
+    provider,
+    targetLang,
+    promptId,
+    translate,
+    translatorPreservesMarkup,
+  ]);
+
+  const onSectionLoad = useEffectEvent(() => {
+    if (!enabled.current) return;
+    observeTextNodes();
+    hintInitialTranslating();
+  });
 
   useEffect(() => {
-    if (!view || !enabled.current) return;
+    if (!view) return;
 
+    const handleLoad = () => onSectionLoad();
     if ('renderer' in view) {
-      view.addEventListener('load', observeTextNodes);
-      view.addEventListener('load', hintInitialTranslating);
+      view.addEventListener('load', handleLoad);
     } else {
       observeTextNodes();
     }
     return () => {
       if ('renderer' in view) {
-        view.removeEventListener('load', observeTextNodes);
-        view.removeEventListener('load', hintInitialTranslating);
+        view.removeEventListener('load', handleLoad);
       }
       observerRefs.current.forEach((observer) => observer.disconnect());
       observerRefs.current = [];
       translatedElements.current = [];
+      translationGeneration.current++;
       translationQueue.current = [];
+      scheduledTranslations.current = new Set();
       activeTranslations.current = 0;
       if (batchTimerRef.current) {
         clearTimeout(batchTimerRef.current);

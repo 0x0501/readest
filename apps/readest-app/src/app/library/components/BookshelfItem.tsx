@@ -1,7 +1,9 @@
 import clsx from 'clsx';
+import { useDndContext } from '@dnd-kit/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useSettingsStore } from '@/store/settingsStore';
+import { selectBookDownloadProgress, useTransferStore } from '@/store/transferStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useLongPress } from '@/hooks/useLongPress';
 import { Menu, MenuItem } from '@tauri-apps/api/menu';
@@ -11,13 +13,15 @@ import { eventDispatcher } from '@/utils/event';
 import { openExternalUrl } from '@/utils/open';
 import { getBookGoodreadsQuery, getGoodreadsSearchUrl } from '@/utils/goodreads';
 import { getOSPlatform } from '@/utils/misc';
-import { getSeriesIndex } from '@/utils/book';
+import { getBookPageCount, getSeriesIndex } from '@/utils/book';
+import { isAudiobook } from '@/utils/audiobook';
 import { throttle } from '@/utils/throttle';
 import { LibraryCoverFitType, LibraryViewModeType } from '@/types/settings';
 import { FILE_REVEAL_LABELS, FILE_REVEAL_PLATFORMS } from '@/utils/os';
 import { Book, BooksGroup, ReadingStatus } from '@/types/book';
 import {
   getBookContextMenuItemIds,
+  LIBRARY_TOUCH_LONG_PRESS_MOVE_THRESHOLD,
   type BookContextMenuItemId,
 } from '@/app/library/utils/libraryUtils';
 import { isTauriAppPlatform } from '@/services/environment';
@@ -26,6 +30,7 @@ import BookItem from './BookItem';
 import GroupItem from './GroupItem';
 import BookContextMenuPopup, { type BookContextMenuItem } from './BookContextMenuPopup';
 import { useOpenBook } from '../hooks/useOpenBook';
+import { useBookFocus, useBookTap } from '../hooks/useBookTap';
 
 // A native popup blocks Tauri's main thread until the menu is dismissed and
 // holds the webview's resources table lock for that whole time, while
@@ -83,15 +88,22 @@ const releaseMenu = (built: Promise<NativeMenu>) => {
 };
 
 interface BookshelfItemProps {
+  dragEnabled?: boolean;
   mode: LibraryViewModeType;
+  /** Grid tiles in a masonry shelf, sized to each cover's own proportions. */
+  masonry?: boolean;
   item: Book | BooksGroup;
   coverFit: LibraryCoverFitType;
   skeuomorphicCovers?: boolean;
+  showPageCount?: boolean;
+  coverOnly?: boolean;
   isSelectMode: boolean;
   itemSelected: boolean;
+  /** A direct download's progress; a queued one is read from the store here. */
   transferProgress: number | null;
   setLoading: React.Dispatch<React.SetStateAction<boolean>>;
-  toggleSelection: (hash: string) => void;
+  /** `extend`: Shift was held, so select up to the last clicked item (#6632). */
+  toggleSelection: (hash: string, extend?: boolean) => void;
   handleGroupBooks: () => void;
   handleBookDownload: (
     book: Book,
@@ -108,10 +120,14 @@ interface BookshelfItemProps {
 }
 
 const BookshelfItem: React.FC<BookshelfItemProps> = ({
+  dragEnabled = false,
   mode,
+  masonry,
   item,
   coverFit,
   skeuomorphicCovers,
+  showPageCount,
+  coverOnly = false,
   isSelectMode,
   itemSelected,
   transferProgress,
@@ -129,23 +145,44 @@ const BookshelfItem: React.FC<BookshelfItemProps> = ({
 }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
+  const { active: dragActive } = useDndContext();
+  const itemRef = useRef<HTMLDivElement>(null);
+  const pressWasDragged = useRef(false);
+  const extendSelection = useRef(false);
+  useEffect(() => {
+    if (
+      dragActive &&
+      itemRef.current
+        ?.closest('[data-bookshelf-drag-id]')
+        ?.getAttribute('data-bookshelf-drag-id') === String(dragActive.id)
+    )
+      pressWasDragged.current = true;
+  }, [dragActive]);
   const { settings } = useSettingsStore();
   const { openBook } = useOpenBook({ setLoading, handleBookDownload });
+  // Each card reads its own book's queued download, so a progress tick redraws
+  // that card alone rather than the whole shelf (#8489). A direct download's
+  // progress, passed in, wins as before.
+  const queuedProgress = useTransferStore((state) =>
+    'hash' in item ? selectBookDownloadProgress(state.transfers, item.hash) : null,
+  );
 
   const showBookDetailsModal = useCallback(async (book: Book) => {
     handleShowDetailsBook(book);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  const tapBook = useBookTap(openBook, showBookDetailsModal);
+  const focusBook = useBookFocus(showBookDetailsModal);
 
   const handleBookClick = useCallback(
-    async (book: Book) => {
+    (book: Book, byKey?: boolean) => {
       if (isSelectMode) {
         toggleSelection(book.hash);
         return;
       }
-      await openBook(book);
+      tapBook(book, byKey);
     },
-    [isSelectMode, openBook, toggleSelection],
+    [isSelectMode, tapBook, toggleSelection],
   );
 
   const handleGroupClick = useCallback(
@@ -358,14 +395,14 @@ const BookshelfItem: React.FC<BookshelfItemProps> = ({
   }, [item, itemSelected, isSelectMode, settings.localBooksDir, _]);
 
   const handleSelectItem = useCallback(
-    throttle(() => {
+    throttle((extend?: boolean) => {
       if (!isSelectMode) {
         handleSetSelectMode(true);
       }
       if ('format' in item) {
-        toggleSelection((item as Book).hash);
+        toggleSelection((item as Book).hash, extend);
       } else {
-        toggleSelection((item as BooksGroup).id);
+        toggleSelection((item as BooksGroup).id, extend);
       }
     }, 100),
     [isSelectMode, item, handleSetSelectMode, toggleSelection],
@@ -373,13 +410,16 @@ const BookshelfItem: React.FC<BookshelfItemProps> = ({
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const handleOpenItem = useCallback(
-    throttle(() => {
+    throttle((byKey?: boolean) => {
       if (isSelectMode) {
-        handleSelectItem();
+        // Each activation sets Shift for itself; a bare click (assistive tech) has none.
+        const extend = extendSelection.current;
+        extendSelection.current = false;
+        handleSelectItem(extend);
         return;
       }
       if ('format' in item) {
-        handleBookClick(item as Book);
+        handleBookClick(item as Book, byKey);
       } else {
         handleGroupClick(item as BooksGroup);
       }
@@ -406,29 +446,29 @@ const BookshelfItem: React.FC<BookshelfItemProps> = ({
     [item, itemSelected, isSelectMode, settings.localBooksDir],
   );
 
-  const { pressing, handlers } = useLongPress(
-    {
-      onLongPress: () => {
-        handleSelectItem();
-      },
-      onTap: () => {
-        handleOpenItem();
-      },
-      onContextMenu: (e) => {
-        if (appService?.hasContextMenu) {
-          handleContextMenu({ x: e.clientX, y: e.clientY });
-        } else if (appService?.isAndroidApp) {
-          handleSelectItem();
-        }
-      },
+  const { pressing, handlers } = useLongPress({
+    touchLongPressMoveThreshold: dragEnabled ? undefined : LIBRARY_TOUCH_LONG_PRESS_MOVE_THRESHOLD,
+    onLongPress: () => {
+      if (!dragEnabled) handleSelectItem();
     },
-    [isSelectMode, handleSelectItem, handleOpenItem, handleContextMenu],
-  );
+    onTap: () => {
+      if (!dragActive && !pressWasDragged.current) handleOpenItem();
+    },
+    suppressTouchContextMenu: appService?.appPlatform === 'web',
+    onContextMenu: (e) => {
+      if (appService?.hasContextMenu) {
+        handleContextMenu({ x: e.clientX, y: e.clientY });
+      } else if (appService?.isAndroidApp) {
+        handleSelectItem();
+      }
+    },
+  });
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      handleOpenItem();
+      extendSelection.current = e.shiftKey;
+      handleOpenItem(true);
     }
     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       e.preventDefault();
@@ -446,6 +486,8 @@ const BookshelfItem: React.FC<BookshelfItemProps> = ({
     showSeriesIndex && mode === 'grid' && 'format' in item
       ? getSeriesIndex(item.metadata?.seriesIndex)
       : undefined;
+  const pageCount =
+    showPageCount && 'format' in item && !isAudiobook(item) ? getBookPageCount(item) : undefined;
   const itemDataAttrs =
     'format' in item ? { 'data-book-hash': item.hash } : { 'data-group-name': item.name };
 
@@ -461,39 +503,72 @@ const BookshelfItem: React.FC<BookshelfItemProps> = ({
           pressing && mode === 'grid' ? 'not-eink:scale-95' : 'scale-100',
         )}
         role='button'
+        ref={itemRef}
         tabIndex={0}
         aria-label={
           'format' in item
-            ? seriesIndex !== undefined
-              ? `${item.title} #${seriesIndex}`
-              : item.title
+            ? [
+                seriesIndex !== undefined ? `${item.title} #${seriesIndex}` : item.title,
+                pageCount && _('{{count}} pages', { count: pageCount }),
+              ]
+                .filter(Boolean)
+                .join(', ')
             : item.name
+        }
+        aria-description={dragEnabled ? _('Drag to reorder') : undefined}
+        aria-keyshortcuts={
+          dragEnabled
+            ? 'Alt+ArrowLeft Alt+ArrowRight Alt+ArrowUp Alt+ArrowDown Alt+Shift+ArrowUp'
+            : undefined
         }
         style={{
           transition: 'transform 0.2s',
         }}
         onKeyDown={handleKeyDown}
+        onFocus={(e) => {
+          if ('format' in item && !isSelectMode) focusBook(e, item);
+        }}
         onPointerEnter={() => {
           if (appService?.hasContextMenu && !appService.isLinuxApp) void ensureMenu();
         }}
         {...itemDataAttrs}
         {...handlers}
+        onPointerDown={(event) => {
+          pressWasDragged.current = false;
+          handlers.onPointerDown(event);
+        }}
+        onPointerUp={(event) => {
+          extendSelection.current = event.shiftKey;
+          handlers.onPointerUp(event);
+          pressWasDragged.current = false;
+        }}
+        onPointerLeave={(event) => {
+          handlers.onPointerLeave(event);
+          pressWasDragged.current = false;
+        }}
+        onPointerCancel={(event) => {
+          handlers.onPointerCancel(event);
+          pressWasDragged.current = false;
+        }}
       >
         <div className='flex h-full flex-col justify-end'>
           {'format' in item ? (
             <BookItem
               mode={mode}
+              masonry={masonry}
               book={item}
               coverFit={coverFit}
               skeuomorphicCovers={skeuomorphicCovers}
+              coverOnly={coverOnly}
               isSelectMode={isSelectMode}
               bookSelected={itemSelected}
-              transferProgress={transferProgress}
+              transferProgress={transferProgress ?? queuedProgress}
               handleBookUpload={handleBookUpload}
               handleBookDownload={handleBookDownload}
               showBookDetailsModal={showBookDetailsModal}
               showTimeRemaining={showTimeRemaining}
               seriesIndex={seriesIndex}
+              pageCount={pageCount}
             />
           ) : (
             <GroupItem
@@ -501,6 +576,7 @@ const BookshelfItem: React.FC<BookshelfItemProps> = ({
               group={item}
               coverFit={coverFit}
               skeuomorphicCovers={skeuomorphicCovers}
+              coverOnly={coverOnly}
               isSelectMode={isSelectMode}
               groupSelected={itemSelected}
             />

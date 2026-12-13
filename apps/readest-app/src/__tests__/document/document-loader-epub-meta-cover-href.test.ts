@@ -1,6 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { DocumentLoader } from '@/libs/document';
+
+beforeAll(() => {
+  vi.stubGlobal('Blob', NodeBlob);
+  vi.stubGlobal('File', NodeFile);
+});
+afterAll(() => vi.unstubAllGlobals());
 
 const imageBytes = (tag: number) => new Uint8Array([0xff, 0xd8, 0xff, 0xe0, tag]);
 

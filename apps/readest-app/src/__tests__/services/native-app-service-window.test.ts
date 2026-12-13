@@ -1,7 +1,9 @@
-import { describe, test, expect, vi } from 'vitest';
+import { afterEach, describe, test, expect, vi } from 'vitest';
 import type { Book } from '@/types/book';
 
 const osTypeMock = vi.fn().mockReturnValue('macos');
+const selectDirectoryMock = vi.fn<() => Promise<{ path?: string; cancelled: boolean }>>();
+const openDialogMock = vi.fn().mockResolvedValue(null);
 const invokeMock = vi.fn<(command: string, args?: unknown) => Promise<unknown>>();
 invokeMock.mockResolvedValue(undefined);
 type CoverEventCallback = (event: {
@@ -14,7 +16,7 @@ const loadLibraryBooksMock = vi.fn(
   async (
     _fs: unknown,
     generateCoverImageUrl: (book: Record<string, unknown>) => Promise<string>,
-  ) => {
+  ): Promise<Record<string, unknown>[]> => {
     const book = {
       hash: '0123456789abcdef0123456789abcdef',
       format: 'EPUB',
@@ -66,12 +68,14 @@ vi.mock('@/services/libraryService', () => ({
 
 vi.mock('@/store/libraryStore', () => ({
   useLibraryStore: {
-    getState: () => ({ setBookCoverThumbnail: setBookCoverThumbnailMock }),
+    getState: () => ({
+      setBookCoverThumbnail: setBookCoverThumbnailMock,
+    }),
   },
 }));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
-  open: vi.fn().mockResolvedValue(null),
+  open: (...args: unknown[]) => openDialogMock(...args),
   save: vi.fn().mockResolvedValue(null),
   ask: vi.fn().mockResolvedValue(true),
 }));
@@ -87,6 +91,7 @@ vi.mock('@tauri-apps/api/path', () => ({
 }));
 
 vi.mock('@/utils/bridge', () => ({
+  selectDirectory: () => selectDirectoryMock(),
   copyURIToPath: vi.fn().mockResolvedValue({ path: '' }),
   getStorefrontRegionCode: vi.fn().mockResolvedValue({ regionCode: null }),
   hasAmbientLightSensor: vi.fn().mockResolvedValue({ available: false }),
@@ -214,6 +219,24 @@ describe('NativeAppService cover optimization', () => {
     }
   }, 15_000);
 
+  test("names each cover's cached thumbnail without listing the cache (#8223)", async () => {
+    const hash = '0123456789abcdef0123456789abcdef';
+    const thumbnailDir = '/tmp/app-cache/cover-thumbnails/v1';
+    invokeMock.mockClear();
+    const service = await loadServiceWithOS('windows');
+    service.localBooksDir = '/tmp/books';
+
+    const [book] = await service.loadLibraryBooks();
+
+    expect(service.getCoverThumbnailUrl(book!)).toBe(`asset://${thumbnailDir}/${hash}-legacy.jpg`);
+    expect(service.getCoverThumbnailUrl({ ...book!, coverHash: 'b'.repeat(32) })).toBe(
+      `asset://${thumbnailDir}/${hash}-${'b'.repeat(32)}.jpg`,
+    );
+    expect(service.getCoverThumbnailUrl({ ...book!, coverImageUrl: null })).toBeNull();
+    // Startup cost doesn't grow with the library: nothing lists the cache.
+    expect(invokeMock).not.toHaveBeenCalledWith('read_dir', expect.anything());
+  });
+
   test('microbatches distinct covers and retries after an interrupted IPC submission', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     invokeMock.mockClear();
@@ -332,5 +355,55 @@ describe('NativeAppService rounded-window capability', () => {
   test('Windows does not use a rounded (transparent) window', async () => {
     const service = await loadServiceWithOS('windows');
     expect(service.hasRoundedWindow).toBe(false);
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe('NativeAppService folder import', () => {
+  test.each([
+    ['ios', 'appstore', true],
+    ['ios', 'readest', true],
+    ['macos', 'appstore', false],
+    ['macos', 'readest', true],
+    ['android', 'playstore', true],
+    ['android', 'readest', true],
+    ['windows', 'readest', true],
+    ['linux', 'readest', true],
+  ] as const)('%s / %s: directory import is %s', async (os, channel, enabled) => {
+    vi.stubEnv('NEXT_PUBLIC_DIST_CHANNEL', channel);
+    const service = await loadServiceWithOS(os);
+    expect(service.canReadExternalDir).toBe(enabled);
+    if (channel === 'appstore') {
+      expect(service.canCustomizeRootDir).toBe(false);
+    }
+  });
+
+  test('iOS App Store folder selection uses the native picker and grants the selected path', async () => {
+    vi.stubEnv('NEXT_PUBLIC_DIST_CHANNEL', 'appstore');
+    const service = await loadServiceWithOS('ios');
+    const path = '/private/var/mobile/Library/Mobile Documents/example/Books';
+    selectDirectoryMock.mockResolvedValueOnce({ path, cancelled: false });
+    invokeMock.mockClear();
+    openDialogMock.mockClear();
+
+    expect(await service.selectDirectory()).toBe(path);
+    expect(selectDirectoryMock).toHaveBeenCalled();
+    expect(openDialogMock).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('allow_paths_in_scopes', {
+      paths: [path],
+      isDirectory: true,
+    });
+  });
+
+  test('cancelling the iOS folder picker grants no path', async () => {
+    const service = await loadServiceWithOS('ios');
+    selectDirectoryMock.mockResolvedValueOnce({ cancelled: true });
+    invokeMock.mockClear();
+
+    expect(await service.selectDirectory()).toBe('');
+    expect(invokeMock).not.toHaveBeenCalledWith('allow_paths_in_scopes', expect.anything());
   });
 });

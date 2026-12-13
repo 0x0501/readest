@@ -55,6 +55,20 @@ export const isCaselessLang = (lang: string | null | undefined): boolean => {
   ].includes(normalizedLang);
 };
 
+/**
+ * True when the active UI language uses a script with no upper/lower case
+ * distinction (CJK, Arabic-script, Hebrew, major Indic scripts, Thai,
+ * Tibetan). Use this to opt out of UI rules that depend on the `uppercase`
+ * CSS property for emphasis — those rules render as no-ops in caseless
+ * scripts and the affected text needs alternate visual weight (typically a
+ * larger font-size). Reads the active i18next locale from localStorage and
+ * falls back to navigator.language.
+ */
+export const isCaselessUILang = () => {
+  const uiLanguage = localStorage?.getItem('i18nextLng') || navigator.language || '';
+  return isCaselessLang(uiLanguage);
+};
+
 const ZH_SCRIPTS_MAPPING: Record<string, string> = {
   zh: 'zh-Hans',
   'zh-cn': 'zh-Hans',
@@ -103,14 +117,19 @@ export const isSameLang = (lang1?: string | null, lang2?: string | null): boolea
 export const isValidLang = (lang?: string) => {
   if (!lang) return false;
   if (typeof lang !== 'string') return false;
-  if (['und', 'mul', 'mis', 'zxx'].includes(lang)) return false;
+  // Compare the normalized code: language tags are case-insensitive, and
+  // `und`, `mul`, `mis` and `zxx` are themselves listed in ISO 639-2, so an
+  // `UND` or `und-Latn` that slipped past this check would count as valid.
   const code = normalizedLangCode(lang);
-  return iso6392.some((l) => l.iso6391 === code || l.iso6392B === code);
+  if (['und', 'mul', 'mis', 'zxx'].includes(code)) return false;
+  return iso6392.some((l) => l.iso6391 === code || l.iso6392B === code || l.iso6392T === code);
 };
 
+// Converts the base subtag and keeps any region: `zho-CN` → `zh-CN`.
 export const code6392to6391 = (code: string): string => {
-  const lang = iso6392.find((l) => l.iso6392B === code);
-  return lang?.iso6391 || '';
+  const [base, ...rest] = code.split('-');
+  const lang = iso6392.find((l) => l.iso6392B === base || l.iso6392T === base);
+  return lang?.iso6391 ? [lang.iso6391, ...rest].join('-') : '';
 };
 
 const commonIndivToMacro: Record<string, string> = {
@@ -132,26 +151,59 @@ export const code6393to6391 = (code: string): string => {
 
 export const getLanguageName = (code: string): string => {
   const lang = normalizedLangCode(code);
-  const language = iso6392.find((l) => l.iso6391 === lang || l.iso6392B === lang);
+  const language = iso6392.find(
+    (l) => l.iso6391 === lang || l.iso6392B === lang || l.iso6392T === lang,
+  );
   return language ? language.name : lang;
 };
 
+const SCRIPT_LANG_CHARS =
+  /[\p{Script=Hebrew}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u;
+const countMatches = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0;
+
+// Untagged or `en` text switches to the language of its script only when that
+// script carries most of the words: an English novel that types 一 for a dash
+// must not have the paragraph read by a Chinese voice. A run of Latin or Hebrew
+// letters is one word, and so is each CJK character.
 export const inferLangFromScript = (text: string, lang: string): string => {
-  if (!lang || lang === 'en') {
-    if (/[\p{Script=Hangul}]/u.test(text)) {
-      return 'ko';
-    } else if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) {
-      return 'ja';
-    } else if (/[\p{Script=Han}]/u.test(text)) {
-      return 'zh';
-    }
-  }
-  return lang;
+  if ((lang && lang !== 'en') || !SCRIPT_LANG_CHARS.test(text)) return lang;
+  const latinWords = countMatches(text, /\p{Script=Latin}+/gu);
+  if (countMatches(text, /\p{Script=Hebrew}+/gu) > latinWords) return 'he';
+  const cjkChars = countMatches(
+    text,
+    /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu,
+  );
+  if (cjkChars <= latinWords) return lang;
+  if (/\p{Script=Hangul}/u.test(text)) return 'ko';
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'ja';
+  return 'zh';
 };
+
+// How much text detectLanguage reads before stripping noise. Callers may pass a
+// whole book, so the scan is capped; it is long enough to reach past a
+// downloader's header of links (#7435).
+export const LANGUAGE_SAMPLE_MAX_CHARS = 32768;
+
+// URLs and long hex runs (hashed file names) are Latin letters that say nothing
+// about the book's language. TXT files saved by downloader tools open with a
+// header full of them, which pushed franc to guess Spanish, Italian or
+// Portuguese for a Chinese book. See issue #7435.
+// A URL ends at whitespace or CJK punctuation, so a Chinese path (`/封面图片`)
+// goes with it but prose after `…/1.html，` is kept. The scheme length is capped
+// so a long unbroken word is scanned in linear time. The hex run is delimited
+// without a lookbehind, which older WebKit can't parse
+// (`pnpm check:lookbehind-regex`). Whitespace is collapsed last so the gaps
+// left by removed URLs don't fill the sample.
+const stripLanguageNoise = (text: string): string =>
+  text
+    .replace(/[a-z][a-z\d+.-]{0,31}:\/\/[^\s\u3000-\u303f\uff00-\uffef]+/gi, ' ')
+    .replace(/(^|[^\da-f])[\da-f]{16,}(?![\da-f])/gi, '$1 ')
+    .replace(/\s+/g, ' ');
 
 export const detectLanguage = (content: string): string => {
   try {
-    const sample = content.substring(0, 1000);
+    const head = content.substring(0, LANGUAGE_SAMPLE_MAX_CHARS);
+    const sample = stripLanguageNoise(head).substring(0, 1000);
     const iso6393Lang = franc(sample);
     const iso6391Lang = code6393to6391(iso6393Lang);
     if (iso6391Lang) return iso6391Lang;

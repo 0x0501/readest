@@ -2,15 +2,18 @@ import { and, eq, isNull, sql, sum } from 'drizzle-orm';
 import { NextResponse } from 'next/server';
 import { validateUserAndToken } from '@/libs/auth/verify';
 import { type Db, schema, withDb } from '@/libs/db';
+import { isBookDataFileKey } from '@/utils/bookDataKey';
 import { rejectionToHttp, resolveActiveShare } from '@/libs/shareServer';
 import { STORAGE_QUOTA_GRACE_BYTES, getStoragePlanData } from '@/utils/access';
 import { copyObject, objectExists } from '@/utils/object';
 
+// The book file, not its cover or its synced book data (TTS packs).
+const isBookFileKey = (fileKey: string): boolean =>
+  !/\.(png|jpe?g|webp|gif)$/i.test(fileKey) && !isBookDataFileKey(fileKey);
+
 interface RouteParams {
   params: Promise<{ token: string }>;
 }
-
-const isCoverKey = (fileKey: string) => /\.(png|jpe?g|webp|gif)$/i.test(fileKey);
 
 // POST /api/share/[token]/import — recipient-side library import. Auth required.
 //
@@ -86,7 +89,7 @@ export async function POST(request: Request, { params }: RouteParams) {
       return NextResponse.json({ error: 'Could not check library' }, { status: 500 });
     }
 
-    const existingRows = existing.filter((f) => !isCoverKey(f.fileKey));
+    const existingRows = existing.filter((f) => isBookFileKey(f.fileKey));
     const liveRow = existingRows.find((f) => f.deletedAt === null);
     if (liveRow) {
       return NextResponse.json({

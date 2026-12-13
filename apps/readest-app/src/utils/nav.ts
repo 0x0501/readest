@@ -5,6 +5,7 @@ import { isPWA, isTauriAppPlatform, isWebAppPlatform } from '@/services/environm
 import { BOOK_IDS_SEPARATOR } from '@/services/constants';
 import { AppService } from '@/types/system';
 import { windowNeedsClientOutline } from '@/utils/window';
+import { transitionAway } from '@/utils/viewTransition';
 
 // Labels handed out whose windows are not created yet, so two overlapping
 // launches that read the same window list do not pick the same label.
@@ -113,15 +114,17 @@ export const navigateToReader = (
   router: ReturnType<typeof useRouter>,
   bookIds: string[],
   queryParams?: string,
-  navOptions?: { scroll?: boolean },
+  navOptions?: { scroll?: boolean; replace?: boolean },
 ) => {
   const ids = bookIds.join(BOOK_IDS_SEPARATOR);
+  const navigate = (url: string) =>
+    navOptions?.replace ? router.replace(url, navOptions) : router.push(url, navOptions);
   if (isWebAppPlatform() && !isPWA()) {
-    router.push(`/reader/${ids}${queryParams ? `?${queryParams}` : ''}`, navOptions);
+    navigate(`/reader/${ids}${queryParams ? `?${queryParams}` : ''}`);
   } else {
     const params = new URLSearchParams(queryParams || '');
     params.set('ids', ids);
-    router.push(`/reader?${params.toString()}`, navOptions);
+    navigate(`/reader?${params.toString()}`);
   }
 };
 
@@ -140,17 +143,34 @@ export const navigateToHardcoverConnect = (router: ReturnType<typeof useRouter>)
 // Remember the opener so leaving the profile returns to it, e.g. the book
 // being read when Plans was opened from the reader settings (#6607). The
 // direction picks the slide of the route view transition (useAppRouter).
-export const navigateToProfile = (router: ReturnType<typeof useRouter>) => {
+export const navigateToProfile = (router: ReturnType<typeof useRouter>, section?: string) => {
   const { pathname, search } = window.location;
   document.documentElement.setAttribute('data-nav-direction', 'forward');
-  router.push(`/user?redirect=${encodeURIComponent(pathname + search)}`);
+  const params = new URLSearchParams();
+  if (section) {
+    params.set('section', section);
+  }
+  params.set('redirect', pathname + search);
+  router.push(`/user?${params.toString()}`);
 };
 
 export const navigateBackFromProfile = (
   router: ReturnType<typeof useRouter>,
   redirect: string | null | undefined,
+  readerBeneath = false,
 ) => {
   document.documentElement.setAttribute('data-nav-direction', 'back');
+  // Go back to a book still open beneath. Replacing /user with a second reader
+  // entry stranded the first: the Android back key closed the book and landed
+  // on it, stuck on a spinner (#7567). The slide waits for the book to show.
+  if (redirect && readerBeneath) {
+    void transitionAway(
+      async () => router.back(),
+      () => !!document.querySelector('foliate-view'),
+      'back',
+    );
+    return;
+  }
   // Browsers read a backslash as '/', so a redirect like '/\host' leaves the app.
   if (redirect?.startsWith('/') && !redirect.startsWith('//') && !redirect.includes('\\')) {
     router.replace(redirect);
@@ -171,7 +191,13 @@ export const navigateToLibrary = (
     queryParams = lastLibraryParams;
   }
 
-  router.replace(`/library${queryParams ? `?${queryParams}` : ''}`, navOptions);
+  // Stay on `/` when the library is already mounted at the root route (e.g. PWA
+  // `start_url: "/"` or direct root visits) so updating query params does not
+  // switch App Router segments from `src/app/page.tsx` to `src/app/library/page.tsx`
+  // and unmount open menus or the bookshelf.
+  const pathname =
+    typeof window !== 'undefined' && window.location.pathname === '/' ? '/' : '/library';
+  router.replace(`${pathname}${queryParams ? `?${queryParams}` : ''}`, navOptions);
 };
 
 // Recovery action when a reader has nothing to display — e.g. all books were

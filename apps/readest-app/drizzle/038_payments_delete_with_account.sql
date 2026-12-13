@@ -1,0 +1,1 @@
+../../../docker/volumes/db/migrations/038_payments_delete_with_account.sql

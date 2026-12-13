@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   exchangeCode,
@@ -43,6 +44,26 @@ describe('tokenEndpoint', () => {
     expect(form.has('client_secret')).toBe(false);
     // Date.now() pinned to 0, margin 60s, so expiry = (3600 - 60) * 1000.
     expect(tokens).toEqual({ accessToken: 'AT', refreshToken: 'RT', expiresAt: 3540 * 1000 });
+  });
+
+  test('exchangeCode sends the client secret when the provider issued one', async () => {
+    const fetchFn = vi.fn(async (_url: string, _init: RequestInit) =>
+      jsonResponse({ access_token: 'AT', token_type: 'Bearer' }),
+    );
+    await exchangeCode(
+      {
+        code: 'C',
+        verifier: 'V',
+        clientId: 'cid',
+        clientSecret: 'secret',
+        redirectUri: 'readest://neodb-auth',
+        tokenEndpoint: 'https://neodb.social/oauth/token',
+      },
+      fetchFn,
+    );
+    const form = new URLSearchParams(fetchFn.mock.calls[0]?.[1].body as string);
+    expect(form.get('client_secret')).toBe('secret');
+    expect(form.get('client_id')).toBe('cid');
   });
 
   test('refreshAccessToken posts a refresh grant with no redirect_uri or secret', async () => {

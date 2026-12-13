@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 
@@ -30,7 +32,7 @@ vi.mock('@/store/readerStore', () => ({
   ),
 }));
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: () => ({ getBookData: () => h.bookData }),
+  ...bookDataStoreHooks(() => ({ getBookData: () => h.bookData })),
 }));
 vi.mock('@/store/settingsStore', () => ({
   useSettingsStore: Object.assign(
@@ -74,11 +76,11 @@ const setup = (columnCount = 1, renderer: Record<string, unknown> = {}) => {
     usePagination(BOOK_KEY, { current: view as unknown as FoliateView }, { current: container }),
   );
   // The reader's iframe handlers post from the app window itself.
-  const tap = async (screenX: number, source: MessageEventSource | null = window) => {
+  const tap = async (windowX: number, source: MessageEventSource | null = window) => {
     await act(async () => {
       await result.current.handlePageFlip(
         new MessageEvent('message', {
-          data: { bookKey: BOOK_KEY, type: 'iframe-single-click', screenX, media: MEDIA },
+          data: { bookKey: BOOK_KEY, type: 'iframe-single-click', windowX, media: MEDIA },
           source,
         }),
       );

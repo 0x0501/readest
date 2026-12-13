@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
@@ -25,6 +26,8 @@ const decodeBase64Json = (b64: string) =>
   JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))));
 
 const API = 'https://web.readest.com/api/crosspoint';
+// Device sign-in, shared with KOReader and Readest's own QR code sign-in.
+const SIGN_IN = 'https://web.readest.com/api/auth/device';
 const TOKEN_FILE = deviceJson.token.file;
 const ACCOUNT_FILE = '/.crosspoint/readest-account.json';
 const EMAIL = 'reader@example.com';
@@ -72,6 +75,8 @@ let settingsPostStatus: number;
 let log: string[];
 // The version in the installed plugin's manifest.json.
 let installedVersion: string;
+// The reader's /Vocabulary.txt; null when it saved no lookups.
+let vocabularyFile: string | null;
 
 const mount = async (account: unknown = null) => {
   const sink = log;
@@ -80,6 +85,11 @@ const mount = async (account: unknown = null) => {
     vi.fn(async (url: string, init?: RequestInit) => {
       if (url === '/plugin?name=readest&file=manifest.json') {
         return new Response(JSON.stringify({ title: 'Readest', version: installedVersion }));
+      }
+      if (url === `/download?path=${encodeURIComponent('/Vocabulary.txt')}`) {
+        return vocabularyFile === null
+          ? new Response('Item not found', { status: 404 })
+          : new Response(vocabularyFile);
       }
       if (url.startsWith('/download') && url.endsWith(encodeURIComponent('/update.zip'))) {
         return new Response(ZIP_BYTES);
@@ -116,8 +126,8 @@ const mount = async (account: unknown = null) => {
 const field = (name: string) => container.querySelector(`[name="${name}"]`) as HTMLInputElement;
 const shown = (el: Element | null) => (el as HTMLElement | null)?.style.display !== 'none';
 const statusText = () => container.querySelector('[data-status]')?.textContent ?? '';
-const relayCalls = (method: string, path = '') =>
-  api.relay.mock.calls.filter(([m, url]) => m === method && String(url).startsWith(API + path));
+const relayCalls = (method: string, path = '', base = API) =>
+  api.relay.mock.calls.filter(([m, url]) => m === method && String(url).startsWith(base + path));
 // The last content written to each file.
 const files = () =>
   Object.fromEntries(
@@ -140,17 +150,21 @@ const PENDING = json(400, { error: 'authorization_pending' });
 const readest = ({
   token = (poll: number) => (poll ? json(200, KEY) : PENDING),
   revokeStatus = 200,
+  vocabulary = () => json(200, { words: 1 }),
 }: {
   token?: (poll: number) => unknown;
   revokeStatus?: number;
+  vocabulary?: (request: number) => unknown;
 } = {}) => {
   // Logs into this test's array even if a request outlives the test.
   const sink = log;
   let polls = 0;
+  let sends = 0;
   api.relay.mockImplementation(async (method: string, url: string) => {
     sink.push(`${method} ${url.replace(API, '')}`);
-    if (url === `${API}/device/code`) return json(200, CODE);
-    if (url === `${API}/device/token`) return token(polls++);
+    if (url === `${SIGN_IN}/code`) return json(200, CODE);
+    if (url === `${SIGN_IN}/token`) return token(polls++);
+    if (url === `${API}/vocabulary`) return vocabulary(sends++);
     if (method === 'DELETE') return json(revokeStatus, { revoked: revokeStatus === 200 });
     return json(404, {});
   });
@@ -182,6 +196,8 @@ beforeEach(() => {
     pluginFile: (file: string) => `/plugin?name=readest&file=${file}`,
   };
   installedVersion = '0.12.10';
+  vocabularyFile = null;
+  localStorage.clear();
   vi.stubGlobal('JSZip', fakeJsZip);
   deviceSettings = {};
   settingsPosts = [];
@@ -212,7 +228,7 @@ describe('Readest CrossPoint plugin', () => {
     expect((container.querySelector('[data-code]') as HTMLElement).hidden).toBe(true);
     expect(api.relay).toHaveBeenCalledWith(
       'POST',
-      `${API}/device/token`,
+      `${SIGN_IN}/token`,
       { 'Content-Type': 'application/json' },
       JSON.stringify({ device_code: 'dc' }),
     );
@@ -339,7 +355,7 @@ describe('Readest CrossPoint plugin', () => {
     field('signin').click();
     await vi.waitFor(() => expect(statusText()).toBe('Waiting for approval…'));
     expect(field('signin').disabled).toBe(true);
-    expect(relayCalls('POST', '/device/code')).toHaveLength(1);
+    expect(relayCalls('POST', '/code', SIGN_IN)).toHaveLength(1);
     field('signout').click(); // stop polling
   });
 
@@ -347,14 +363,14 @@ describe('Readest CrossPoint plugin', () => {
     readest({ token: () => PENDING });
     await mount();
     field('signin').click();
-    await vi.waitFor(() => expect(relayCalls('POST', '/device/token').length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(relayCalls('POST', '/token', SIGN_IN).length).toBeGreaterThan(0));
 
     field('signout').click();
     await vi.waitFor(() => expect(statusText()).toBe('Signed out.'));
     await vi.waitFor(() => expect(field('signin').disabled).toBe(false));
-    const polls = relayCalls('POST', '/device/token').length;
+    const polls = relayCalls('POST', '/token', SIGN_IN).length;
     await new Promise((r) => setTimeout(r, 20));
-    expect(relayCalls('POST', '/device/token')).toHaveLength(polls);
+    expect(relayCalls('POST', '/token', SIGN_IN)).toHaveLength(polls);
     expect(files()[TOKEN_FILE]).toEqual({});
   });
 
@@ -364,7 +380,7 @@ describe('Readest CrossPoint plugin', () => {
     readest({ token: () => new Promise((r) => (approve = r)) });
     await mount();
     field('signin').click();
-    await vi.waitFor(() => expect(relayCalls('POST', '/device/token')).toHaveLength(1));
+    await vi.waitFor(() => expect(relayCalls('POST', '/token', SIGN_IN)).toHaveLength(1));
     field('signout').click();
     approve(json(200, KEY));
 
@@ -537,6 +553,262 @@ describe('Readest CrossPoint plugin', () => {
       );
       expect(api.writeFile).not.toHaveBeenCalled();
       expect(shown(field('update'))).toBe(true);
+    });
+  });
+
+  // CrossPoint saves dictionary lookups to /Vocabulary.txt and sends no event
+  // for them, so the card reads the file and sends new ones to Readest. It
+  // can't read the reader's key, so this browser keeps a key of its own.
+  describe('vocabulary', () => {
+    const BROWSER_KEY = 'readest-key';
+    // One line of /Vocabulary.txt, as CrossPoint 2.1 writes it.
+    const record = (id: string, word: string, title = 'Alice') => ({
+      v: 1,
+      id,
+      timestamp: 1790000000,
+      word,
+      headword: word.toLowerCase(),
+      definition: 'A definition from the reader’s dictionary.',
+      definition_truncated: false,
+      title,
+      author: 'Lewis Carroll',
+      series: '',
+      series_index: null,
+      chapter: 'Down the Rabbit-Hole',
+      page: 3,
+      spine: 2,
+      start_offset: 120,
+    });
+    const lines = (...records: ReturnType<typeof record>[]) =>
+      records.map((r) => `${JSON.stringify(r)}\n`).join('');
+    // What reaches Readest: the word and its book, not the definition.
+    const lookup = (word: string, title = 'Alice') => ({
+      word,
+      title,
+      author: 'Lewis Carroll',
+      timestamp: 1790000000,
+    });
+    const sent = () =>
+      relayCalls('POST', '/vocabulary').map(([, , headers, body]) => ({
+        auth: (headers as Record<string, string>)['Authorization'],
+        lookups: JSON.parse(body as string).lookups,
+      }));
+    const vocabularyText = () => container.querySelector('[data-vocabulary]')?.textContent ?? '';
+    const keepInBrowser = (id: string, access_token: string) =>
+      localStorage.setItem(BROWSER_KEY, JSON.stringify({ id, access_token }));
+    const signedIn = { username: EMAIL, keyId: 'reader-key-id', revoke: [] };
+    // The last lookup sent, and the account it went to.
+    const sentTo = (id: string, username = EMAIL) => ({ username, id });
+
+    it('has this browser approve a code once, then sends the reader’s lookups', async () => {
+      let approved = false;
+      readest({ token: () => (approved ? json(200, KEY) : PENDING) });
+      vocabularyFile = lines(record('a1', 'Curiouser'), record('a2', 'Jabberwock'));
+      await mount(signedIn);
+      // No key in this browser yet: opening the page only counts them.
+      await vi.waitFor(() => expect(vocabularyText()).toBe('2 new lookups to send.'));
+      expect(sent()).toEqual([]);
+
+      field('vocabulary').click();
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Waiting for approval…'));
+      expect(container.querySelector('[data-user-code]')?.textContent).toBe('BCDF-GHJK');
+      expect((container.querySelector('[data-code]') as HTMLElement).hidden).toBe(false);
+
+      approved = true;
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Sent 2 lookups to Readest.'));
+      expect((container.querySelector('[data-code]') as HTMLElement).hidden).toBe(true);
+      expect(sent()).toEqual([
+        { auth: 'Bearer device-key', lookups: [lookup('Curiouser'), lookup('Jabberwock')] },
+      ]);
+      // Sign-in and sign-out revoke the browser's key with the reader's.
+      expect(files()[ACCOUNT_FILE]).toEqual({
+        ...signedIn,
+        revoke: ['new-key-id'],
+        vocabularySent: { username: EMAIL, id: 'a2' },
+      });
+      expect(JSON.parse(localStorage.getItem(BROWSER_KEY)!)).toEqual({
+        id: 'new-key-id',
+        access_token: 'device-key',
+      });
+      // The reader's own key file is untouched.
+      expect(files()[TOKEN_FILE]).toBeUndefined();
+    });
+
+    it('sends the lookups saved since the last send whenever the page opens', async () => {
+      readest();
+      keepInBrowser('browser-key-id', 'browser-key');
+      vocabularyFile = lines(
+        record('a1', 'Curiouser'),
+        record('a2', 'Jabberwock'),
+        record('a3', 'Bandersnatch'),
+      );
+      await mount({ ...signedIn, revoke: ['browser-key-id'], vocabularySent: sentTo('a1') });
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Sent 2 lookups to Readest.'));
+      expect(sent()).toEqual([
+        { auth: 'Bearer browser-key', lookups: [lookup('Jabberwock'), lookup('Bandersnatch')] },
+      ]);
+      expect(relayCalls('POST', '/code', SIGN_IN)).toEqual([]);
+      expect(files()[ACCOUNT_FILE]).toMatchObject({ vocabularySent: sentTo('a3') });
+
+      field('vocabulary').click();
+      await vi.waitFor(() => expect(vocabularyText()).toBe('No new lookups to send.'));
+      expect(sent()).toHaveLength(1);
+    });
+
+    it('sends them all when the file no longer holds the last one sent', async () => {
+      readest();
+      keepInBrowser('browser-key-id', 'browser-key');
+      vocabularyFile = lines(record('b1', 'Curiouser'));
+      await mount({ ...signedIn, revoke: ['browser-key-id'], vocabularySent: sentTo('a3') });
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Sent 1 lookup to Readest.'));
+      expect(sent()).toEqual([{ auth: 'Bearer browser-key', lookups: [lookup('Curiouser')] }]);
+    });
+
+    // A browser signed in to Readest as someone else may approve the code.
+    it('refuses a code approved for another account than the reader’s', async () => {
+      let approved = false;
+      const other = { ...KEY, username: 'other@example.com' };
+      readest({ token: () => (approved ? json(200, other) : PENDING) });
+      vocabularyFile = lines(record('a1', 'Curiouser'));
+      await mount(signedIn);
+      field('vocabulary').click();
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Waiting for approval…'));
+      approved = true;
+      await vi.waitFor(() =>
+        expect(vocabularyText()).toBe(
+          `Failed to send lookups: the code was approved as other@example.com, but this reader is signed in as ${EMAIL}.`,
+        ),
+      );
+      expect(sent()).toEqual([]);
+      expect(relayCalls('DELETE')).toEqual([['DELETE', `${API}/keys/new-key-id`, {}, '']]);
+      expect(localStorage.getItem(BROWSER_KEY)).toBeNull();
+      expect(files()[ACCOUNT_FILE]).toBeUndefined();
+    });
+
+    it('remembers what it sent across signing out and in to the same account', async () => {
+      readest();
+      keepInBrowser('browser-key-id', 'browser-key');
+      vocabularyFile = lines(record('a1', 'Curiouser'), record('a2', 'Jabberwock'));
+      await mount({ ...signedIn, revoke: ['browser-key-id'], vocabularySent: sentTo('a1') });
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Sent 1 lookup to Readest.'));
+      field('signout').click();
+      await vi.waitFor(() => expect(statusText()).toBe('Signed out.'));
+      expect(files()[ACCOUNT_FILE]).toEqual({ vocabularySent: sentTo('a2') });
+
+      vocabularyFile += lines(record('a3', 'Bandersnatch'));
+      await signIn();
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Sent 1 lookup to Readest.'));
+      expect(sent().map(({ lookups }) => lookups)).toEqual([
+        [lookup('Jabberwock')],
+        [lookup('Bandersnatch')],
+      ]);
+      expect(files()[ACCOUNT_FILE]).toMatchObject({ vocabularySent: sentTo('a3') });
+    });
+
+    it('sends every lookup to another account', async () => {
+      readest();
+      vocabularyFile = lines(record('a1', 'Curiouser'), record('a2', 'Jabberwock'));
+      await mount({ vocabularySent: sentTo('a2', 'other@example.com') });
+      await signIn();
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Sent 2 lookups to Readest.'));
+      expect(sent()).toEqual([
+        { auth: 'Bearer device-key', lookups: [lookup('Curiouser'), lookup('Jabberwock')] },
+      ]);
+    });
+
+    it('keeps the key it signed in with and sends right away', async () => {
+      readest();
+      vocabularyFile = lines(record('a1', 'Curiouser'));
+      await mount();
+      await signIn();
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Sent 1 lookup to Readest.'));
+      expect(sent()).toEqual([{ auth: 'Bearer device-key', lookups: [lookup('Curiouser')] }]);
+      expect(relayCalls('POST', '/code', SIGN_IN)).toHaveLength(1);
+      expect(JSON.parse(localStorage.getItem(BROWSER_KEY)!)).toEqual({
+        id: 'new-key-id',
+        access_token: 'device-key',
+      });
+    });
+
+    // Another reader may have had this address, or signed in again elsewhere.
+    it('never sends with a key this reader’s account didn’t hand out', async () => {
+      readest();
+      keepInBrowser('other-key-id', 'other-key');
+      vocabularyFile = lines(record('a1', 'Curiouser'));
+      await mount(signedIn);
+      await vi.waitFor(() => expect(vocabularyText()).toBe('1 new lookup to send.'));
+      expect(sent()).toEqual([]);
+    });
+
+    it('forgets a key Readest refuses', async () => {
+      readest({ vocabulary: () => json(401, { message: 'Unauthorized' }) });
+      keepInBrowser('browser-key-id', 'browser-key');
+      vocabularyFile = lines(record('a1', 'Curiouser'));
+      await mount({ ...signedIn, revoke: ['browser-key-id'] });
+      await vi.waitFor(() =>
+        expect(vocabularyText()).toBe(
+          'Failed to send lookups: Readest refused this browser’s key. Send again to approve a new one.',
+        ),
+      );
+      expect(localStorage.getItem(BROWSER_KEY)).toBeNull();
+      expect(files()[ACCOUNT_FILE]).toBeUndefined();
+    });
+
+    // The device's relay holds each request in its small memory.
+    it('sends in small batches and records each one, so a failure resumes after it', async () => {
+      readest({ vocabulary: (n) => (n < 1 ? json(200, { words: 1 }) : json(500, {})) });
+      keepInBrowser('browser-key-id', 'browser-key');
+      const title = 'A'.repeat(200);
+      const records = Array.from({ length: 60 }, (_, i) => record(`r${i}`, `word${i}`, title));
+      vocabularyFile = lines(...records);
+      await mount({ ...signedIn, revoke: ['browser-key-id'] });
+      await vi.waitFor(() => expect(vocabularyText()).toBe('Failed to send lookups: HTTP 500'));
+      const calls = relayCalls('POST', '/vocabulary');
+      expect(calls).toHaveLength(2);
+      for (const [, , , body] of calls) {
+        expect(new TextEncoder().encode(body as string).length).toBeLessThanOrEqual(4 * 1024);
+      }
+      const first = sent()[0]!.lookups as { word: string }[];
+      expect(first.length).toBeGreaterThan(1);
+      expect(first.length).toBeLessThan(60);
+      expect(files()[ACCOUNT_FILE]).toMatchObject({
+        vocabularySent: sentTo(`r${first.length - 1}`),
+      });
+    });
+
+    it('says what to turn on when the reader has saved no lookups', async () => {
+      readest();
+      await mount(signedIn);
+      // Opening the page says nothing; a click explains.
+      expect(vocabularyText()).toBe('');
+      field('vocabulary').click();
+      await vi.waitFor(() =>
+        expect(vocabularyText()).toBe(
+          'The reader has saved no lookups. Turn on Save Vocabulary Lookups in its Reader settings.',
+        ),
+      );
+      expect(relayCalls('POST', '/code', SIGN_IN)).toEqual([]);
+    });
+
+    it('revokes and forgets this browser’s key at sign-out', async () => {
+      readest();
+      keepInBrowser('browser-key-id', 'browser-key');
+      await mount({ ...signedIn, revoke: ['browser-key-id'] });
+      field('signout').click();
+      await vi.waitFor(() => expect(statusText()).toBe('Signed out.'));
+      expect(relayCalls('DELETE')).toEqual([
+        ['DELETE', `${API}/keys/browser-key-id`, {}, ''],
+        ['DELETE', `${API}/keys/reader-key-id`, {}, ''],
+      ]);
+      expect(localStorage.getItem(BROWSER_KEY)).toBeNull();
+    });
+
+    it('offers Send vocabulary only while signed in', async () => {
+      readest();
+      await mount();
+      expect(shown(container.querySelector('[data-vocabulary-row]'))).toBe(false);
+      await signIn();
+      expect(shown(container.querySelector('[data-vocabulary-row]'))).toBe(true);
     });
   });
 

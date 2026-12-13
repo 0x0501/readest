@@ -89,7 +89,7 @@ export class XCFI {
         // Note that all indices in XPointer/XPath are 1-based
         // but the text() offsets are 0-based. crengine omits the [N] when
         // the book has a single spine item: /body/DocFragment/body/...
-        const match = cfiOrXPath.match(/^\/body\/DocFragment(?:\[(\d+)\])?\//);
+        const match = cfiOrXPath.match(/^\/body\/DocFragment(?:\[(\d+)\])?(?:\/|\.\d+$|$)/);
         if (match) {
           return match[1] ? parseInt(match[1], 10) - 1 : 0;
         }
@@ -434,12 +434,14 @@ export class XCFI {
       segments = path.split('/').filter(Boolean);
       segments = segments.slice(this.anchor.path.split('/').filter(Boolean).length);
     } else {
-      const pathMatch = path.match(/^\/body\/DocFragment(?:\[\d+\])?\/body(.*)$/);
+      // A bare `/body/DocFragment[N]` (Kavita sends `/body/DocFragment[N].0`
+      // for "start of chapter") names the section itself: start at its body.
+      const pathMatch = path.match(/^\/body\/DocFragment(?:\[\d+\])?(?:\/body(.*))?$/);
       if (!pathMatch) {
         throw new Error(`Invalid XPointer format: ${path}`);
       }
       current = this.document.body;
-      segments = pathMatch[1]!.split('/').filter(Boolean);
+      segments = (pathMatch[1] ?? '').split('/').filter(Boolean);
     }
 
     for (const [depth, segment] of segments.entries()) {
@@ -798,13 +800,22 @@ export const getCFIFromXPointer = (
 export const getCFIFromXPointerRange = (start: string, end: string, bookDoc?: BookDoc) =>
   convertXPointer(start, end, undefined, undefined, bookDoc);
 
+/**
+ * Newer crengine (137cba4, in KOReader nightlies) writes `[1]` on a step even when it has no
+ * same-name sibling: `/body[1]/DocFragment[23]/body[1]/div[1]/p[4]/text()[1].0`. `tag[1]` is the
+ * same step as `tag`, so read both one way. `text()[1]` stays: the parser reads it as is.
+ */
+const dropFirstStepIndexes = (xpointer: string) => xpointer.replace(/([\w-]+)\[1\]/g, '$1');
+
 const convertXPointer = async (
-  xpointer: string,
-  endXPointer: string | undefined,
+  rawXPointer: string,
+  rawEndXPointer: string | undefined,
   doc?: Document,
   index?: number,
   bookDoc?: BookDoc,
 ) => {
+  const xpointer = dropFirstStepIndexes(rawXPointer);
+  const endXPointer = rawEndXPointer && dropFirstStepIndexes(rawEndXPointer);
   if (xpointer.startsWith('/FictionBook')) {
     if (!bookDoc) throw new Error('FB2 XPointer conversion needs the book.');
     const fb2Index = await getFB2SectionIndex(xpointer, bookDoc);

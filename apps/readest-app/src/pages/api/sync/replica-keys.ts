@@ -3,6 +3,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { NextRequest, NextResponse } from 'next/server';
 import { validateUserAndToken } from '@/libs/auth/verify';
 import { withDb } from '@/libs/db';
+import { throttleSync } from '@/libs/syncThrottle';
 import { withUserContext } from '@/libs/db/rpc';
 import { corsAllMethods, runMiddleware } from '@/utils/cors';
 import { clientSafeMessage } from '@/libs/errors';
@@ -43,6 +44,8 @@ export async function GET(req: NextRequest) {
       return errorResponse(401, 'AUTH', 'Not authenticated');
     }
 
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
     try {
       const result = await withUserContext(db, user.id, (tx) =>
         tx.execute(sql`select * from public.replica_keys_list()`),
@@ -63,6 +66,8 @@ export async function POST(req: NextRequest) {
       return errorResponse(401, 'AUTH', 'Not authenticated');
     }
 
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
     let body: unknown;
     try {
       body = await req.json();
@@ -100,6 +105,8 @@ export async function DELETE(req: NextRequest) {
       return errorResponse(401, 'AUTH', 'Not authenticated');
     }
 
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
     try {
       await withUserContext(db, user.id, (tx) =>
         tx.execute(sql`select public.replica_keys_forget()`),

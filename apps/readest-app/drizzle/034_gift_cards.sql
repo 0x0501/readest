@@ -1,0 +1,1 @@
+../../../docker/volumes/db/migrations/034_gift_cards.sql

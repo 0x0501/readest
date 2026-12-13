@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -39,6 +40,9 @@ vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
     startDragging,
     toggleMaximize: vi.fn().mockResolvedValue(undefined),
+    isMaximized: async () => false,
+    isFullscreen: async () => false,
+    onResized: async () => () => {},
   }),
 }));
 

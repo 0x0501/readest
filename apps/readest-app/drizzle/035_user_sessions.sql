@@ -1,0 +1,1 @@
+../../../docker/volumes/db/migrations/035_user_sessions.sql

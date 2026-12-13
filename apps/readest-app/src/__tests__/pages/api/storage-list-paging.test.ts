@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { MAX_PAGE_SIZE, resolvePageSize } from '@/pages/api/storage/list';
 

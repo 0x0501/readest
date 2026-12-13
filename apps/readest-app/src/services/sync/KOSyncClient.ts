@@ -1,6 +1,6 @@
 import { md5 } from 'js-md5';
 import { Book } from '@/types/book';
-import { KOSyncSettings } from '@/types/settings';
+import { KOSyncFilenameFormat, KOSyncSettings } from '@/types/settings';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { KoSyncProxyPayload } from '@/types/kosync';
 import { isLanAddress } from '@/utils/network';
@@ -9,7 +9,9 @@ import { normalizeCustomHeaders } from '@/utils/customHeaders';
 import { allowsSelfSignedCert, tlsFetch } from '@/utils/tls';
 import { getAPIBaseUrl, isTauriAppPlatform } from '../environment';
 
-const getContributorName = (contributor: unknown): string => {
+// A name map picks `preferredLang` when given, else its first entry: the name
+// as written in the book (foliate lists alternate scripts after it).
+const getContributorName = (contributor: unknown, preferredLang?: string): string => {
   if (typeof contributor === 'string') return contributor.trim();
   if (!contributor || typeof contributor !== 'object') return '';
 
@@ -18,7 +20,7 @@ const getContributorName = (contributor: unknown): string => {
   if (!name || typeof name !== 'object') return '';
 
   const names = name as Record<string, unknown>;
-  const preferredName = names[getUserLang()];
+  const preferredName = preferredLang ? names[preferredLang] : undefined;
   if (typeof preferredName === 'string' && preferredName.trim()) return preferredName.trim();
 
   const fallbackName = Object.values(names).find(
@@ -31,9 +33,37 @@ const getMetadataAuthors = (book: Book): string => {
   const contributors = book.metadata?.author as unknown;
   if (!Array.isArray(contributors)) return book.author;
 
-  const authors = contributors.map(getContributorName).filter(Boolean);
+  const authors = contributors.map((c) => getContributorName(c, getUserLang())).filter(Boolean);
   return authors.length > 0 ? authors.join('\n') : book.author;
 };
+
+/**
+ * The file name a format gives the book. Author - Title and Title - Author
+ * follow KOReader's OPDS browser, which names a download from the feed's
+ * title and authors (joined with ", "), drops the authors when there are
+ * none, and replaces the characters util.replaceAllInvalidChars does.
+ */
+export const formatKOSyncFilename = (book: Book, format: KOSyncFilenameFormat): string => {
+  if (format === 'original') {
+    return book.originalFilename || `${book.title}.${book.format.toLowerCase()}`;
+  }
+  const contributors = book.metadata?.author as unknown;
+  // Not the UI language: every device must hash the same name for a book.
+  const names = (Array.isArray(contributors) ? contributors : [contributors])
+    .map((c) => getContributorName(c))
+    .filter(Boolean);
+  const authors = (names.length > 0 ? names : [book.author].filter(Boolean)).join(', ');
+  const name = !authors
+    ? book.title
+    : format === 'author-title'
+      ? `${authors} - ${book.title}`
+      : `${book.title} - ${authors}`;
+  return `${name.replace(/[\\/:*?"<>|]/g, '_').replace(/[.\s]+$/, '')}.${book.format.toLowerCase()}`;
+};
+
+/** The file name the File Name checksum hashes: the book's own, else the format's. */
+export const getKOSyncFilename = (book: Book, format: KOSyncFilenameFormat = 'original') =>
+  book.metadata?.kosyncFilename || formatKOSyncFilename(book, format);
 
 /**
  * Interface for KOSync progress response from the server
@@ -51,6 +81,8 @@ export class KOSyncClient {
   private config: KOSyncSettings;
   private isLanServer: boolean;
   private usesHttpAuth: boolean = false;
+  /** Why the last progress read or write failed, or null when it didn't. */
+  lastError: string | null = null;
 
   constructor(config: KOSyncSettings) {
     this.config = config;
@@ -141,6 +173,21 @@ export class KOSyncClient {
     return response;
   }
 
+  /** Read-only login check. Unlike {@link connect}, it never registers an account. */
+  async checkConnection(): Promise<{ success: boolean; message?: string }> {
+    try {
+      const response = await this.request('/users/auth');
+      if (response.status === 401) return { success: false, message: 'Invalid credentials.' };
+      if (!response.ok) return { success: false, message: `HTTP ${response.status}` };
+      if (!(await this.isKoSyncJsonResponse(response))) {
+        return { success: false, message: 'Not a KOReader Sync server. Check the Server URL.' };
+      }
+      return { success: true };
+    } catch (e) {
+      return { success: false, message: (e as Error).message || 'Connection error.' };
+    }
+  }
+
   /**
    * Connects to the KOSync server with authentication
    * @param username - The username for authentication
@@ -208,6 +255,7 @@ export class KOSyncClient {
    * @returns Promise with the progress data or null if not found
    */
   async getProgress(book: Book): Promise<KoSyncProgress | null> {
+    this.lastError = null;
     if (!this.config.userkey) return null;
 
     const documentHash = this.getDocumentDigest(book);
@@ -220,6 +268,8 @@ export class KOSyncClient {
         console.error(
           `KOSync: Failed to get progress for ${book.title}. Status: ${response.status}`,
         );
+        // 404 is a book the server has no position for, not a failed sync.
+        if (response.status !== 404) this.lastError = `HTTP ${response.status}`;
         return null;
       }
 
@@ -237,6 +287,7 @@ export class KOSyncClient {
       return { ...data, document: data.document || documentHash };
     } catch (e) {
       console.error('KOSync getProgress failed', e);
+      this.lastError = (e as Error).message || 'Connection error.';
       return null;
     }
   }
@@ -249,6 +300,7 @@ export class KOSyncClient {
    * @returns Promise with boolean indicating success
    */
   async updateProgress(book: Book, progress: string, percentage: number): Promise<boolean> {
+    this.lastError = null;
     if (!this.config.userkey) return false;
 
     const documentHash = this.getDocumentDigest(book);
@@ -289,11 +341,13 @@ export class KOSyncClient {
         console.error(
           `KOSync: Failed to update progress for ${book.title}. Status: ${response.status}`,
         );
+        this.lastError = `HTTP ${response.status}`;
         return false;
       }
       return true;
     } catch (e) {
       console.error('KOSync updateProgress failed', e);
+      this.lastError = (e as Error).message || 'Connection error.';
       return false;
     }
   }
@@ -311,8 +365,8 @@ export class KOSyncClient {
 
   getDocumentDigest(book: Book): string {
     if (this.config.checksumMethod === 'filename') {
-      console.warn('This is not possible anymore, using md5 instead.');
+      return md5(getKOSyncFilename(book, this.config.filenameFormat));
     }
-    return book.hash;
+    return book.metadata?.absFileHash ?? book.hash;
   }
 }

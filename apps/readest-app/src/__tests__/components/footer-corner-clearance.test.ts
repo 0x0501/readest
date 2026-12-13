@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 
 import { getCellCornerRadii, getCornerClearance } from '@/app/reader/utils/footerBand';
@@ -50,5 +51,10 @@ describe('getCellCornerRadii', () => {
 
   it('gives nothing when the screen reports no radius', () => {
     expect(getCellCornerRadii(0, 1, portrait, 0)).toEqual({ left: 0, right: 0 });
+  });
+
+  it('mirrors side-by-side books in an RTL UI, where the first book sits on the right', () => {
+    expect(getCellCornerRadii(0, 2, landscape, 49, true)).toEqual({ left: 0, right: 49 });
+    expect(getCellCornerRadii(1, 2, landscape, 49, true)).toEqual({ left: 49, right: 0 });
   });
 });

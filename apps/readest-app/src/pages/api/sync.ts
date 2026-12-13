@@ -1,13 +1,27 @@
-import { and, asc, desc, eq, getTableColumns, gt, inArray, lt, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  getTableColumns,
+  gt,
+  inArray,
+  isNotNull,
+  lt,
+  or,
+  sql,
+} from 'drizzle-orm';
 import type { PgColumn, PgTable } from 'drizzle-orm/pg-core';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { NextRequest, NextResponse } from 'next/server';
 import { validateUserAndToken } from '@/libs/auth/verify';
+import { chargeSyncPull, throttleSync } from '@/libs/syncThrottle';
 import { schema, withDb } from '@/libs/db';
-import { BookDataRecord } from '@/types/book';
+import { BookConfig, BookDataRecord } from '@/types/book';
+import { mergeTTSPacks, type TTSPacks } from '@/utils/ttsPacks';
 import { transformBookConfigToDB } from '@/utils/transform';
 import { transformBookNoteToDB } from '@/utils/transform';
-import { transformBookToDB } from '@/utils/transform';
+import { sanitizeString, transformBookToDB } from '@/utils/transform';
 import { runMiddleware, corsAllMethods } from '@/utils/cors';
 import {
   SyncData,
@@ -109,6 +123,79 @@ export function resolvePageCountMerge(
 ): number | null {
   const [winner, loser] = clientIsNewer ? [client, server] : [server, client];
   return winner.page_count ?? loser.page_count ?? null;
+}
+
+/**
+ * Keep what is stored for the book_notes columns a push leaves out. They came
+ * after clients shipped: older apps and the KOReader plugin never send them,
+ * and a bulk upsert writes every column any row in the batch names, as NULL
+ * for a row without it. An explicit null still clears one. New text means the
+ * range moved, so the anchor of the old range goes with it.
+ */
+export function keepOmittedNoteColumns(client: DBBookNote, server: DBBookNote): DBBookNote {
+  const keptAnchor = client.text === server.text ? server.crosspoint : null;
+  return {
+    ...client,
+    global: client.global === undefined ? server.global : client.global,
+    ink: client.ink === undefined ? server.ink : client.ink,
+    crosspoint: client.crosspoint === undefined ? keptAnchor : client.crosspoint,
+  };
+}
+
+/**
+ * The same for book_configs, whose position columns stay out of it. A pull takes
+ * the further of location and xpointer, so a location kept beside KOReader's
+ * newer xpointer would pull the reader to it.
+ */
+export function keepOmittedConfigColumns(client: DBBookConfig, server: DBBookConfig): DBBookConfig {
+  return {
+    ...client,
+    rsvp_position: client.rsvp_position === undefined ? server.rsvp_position : client.rsvp_position,
+    search_config: client.search_config === undefined ? server.search_config : client.search_config,
+    view_settings: client.view_settings === undefined ? server.view_settings : client.view_settings,
+  };
+}
+
+/**
+ * Whether a note that lost the row can still give it a CrossPoint anchor. An
+ * anchor says where a reader finds a highlight, not that it changed, so it goes
+ * on a row with none and updated_at stays: a client stamping its copy to get one
+ * in would overwrite whatever other devices did to the note. The same text means
+ * the same range, for a row with no cfi as well: KOReader's highlights have none.
+ */
+export function takesNoteAnchor(client: DBBookNote, server: DBBookNote): boolean {
+  return (
+    !!client.crosspoint &&
+    !server.crosspoint &&
+    !server.deleted_at &&
+    client.text === server.text &&
+    (!server.cfi || client.cfi === server.cfi)
+  );
+}
+
+const parseTTSPacks = (value: unknown): TTSPacks | undefined => {
+  if (!value) return undefined;
+  try {
+    return (typeof value === 'string' ? JSON.parse(value) : value) as TTSPacks;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * A book config's read-aloud packs (BookConfig.ttsPacks): the union of both
+ * rows, whichever wins on updated_at. Recording audio never bumps updated_at
+ * (it must not move reading progress), so the older row can hold packs the
+ * newer lacks. `changed` when the client adds a pack the server row lacks.
+ */
+export function resolveTTSPacksMerge(
+  client: Pick<DBBookConfig, 'tts_packs'>,
+  server: Pick<DBBookConfig, 'tts_packs'>,
+): { value: string | null; changed: boolean } {
+  const serverPacks = parseTTSPacks(server.tts_packs);
+  const merged = mergeTTSPacks(serverPacks, parseTTSPacks(client.tts_packs));
+  const value = merged ? JSON.stringify(merged) : null;
+  return { value, changed: value !== (serverPacks ? JSON.stringify(serverPacks) : null) };
 }
 
 type BookMetadataFields = Pick<
@@ -262,6 +349,17 @@ export function dedupeLatest<T extends ChangeStamps>(records: T[], keys: (keyof 
   });
 }
 
+/**
+ * Whether a note outranks the row another copy of the book holds for it, by
+ * dedupeLatest's rule: an insert is stamped now, so one that doesn't would put
+ * a stale copy ahead of that row, or bring back a note deleted since.
+ */
+export function outranksCopy(client: ChangeStamps, copy: ChangeStamps): boolean {
+  const at = latestChangeMs(client);
+  const copyAt = latestChangeMs(copy);
+  return at > copyAt || (at === copyAt && !!client.deleted_at && !copy.deleted_at);
+}
+
 const transformsToDB = {
   books: transformBookToDB,
   book_notes: transformBookNoteToDB,
@@ -372,6 +470,8 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Not authenticated' }, { status: 403 });
     }
 
+    const throttled = await throttleSync(user.id, 'pull');
+    if (throttled) return throttled;
     const { searchParams } = new URL(req.url);
     const sinceParam = searchParams.get('since');
     const typeParam = searchParams.get('type') as SyncType | undefined;
@@ -599,8 +699,53 @@ export async function GET(req: NextRequest) {
             updated_at_ms: r.updated_at ? new Date(r.updated_at).getTime() : 0,
           }));
 
-        results.statBooks = withMs(statBookRows as unknown as StatBookRecord[]);
-        results.statPages = withMs(statPageRows as unknown as StatPageRecord[]);
+        // A book's reading statistics are deleted (#7494) by setting deleted_at on
+        // its stat_books row: every event of that book read before then is gone.
+        // Its events are still returned, so pages and cursors stay as they were,
+        // but flagged with deleted_at (and deleted_at_ms for the koplugin, whose
+        // JSON decoder turns null into a truthy function) for clients to skip.
+        // Only two kinds of deletion matter: those of the books on this page (to
+        // flag their events), and those changed after the cursor (to return).
+        const statBooks = new Map(
+          (statBookRows as unknown as StatBookRecord[]).map((b) => [b.book_hash, b]),
+        );
+        let pageRows = statPageRows as unknown as StatPageRecord[];
+        if (pageRows.length > 0) {
+          const pageHashes = [...new Set(pageRows.map((r) => r.book_hash))];
+          const deletions = (await db
+            .select(STAT_BOOK_COLUMNS)
+            .from(schema.statBooks)
+            .where(
+              and(
+                eq(schema.statBooks.userId, user.id),
+                isNotNull(schema.statBooks.deletedAt),
+                or(
+                  inArray(schema.statBooks.bookHash, pageHashes),
+                  gt(schema.statBooks.updatedAt, sinceIso),
+                ),
+              ),
+            )) as unknown as StatBookRecord[];
+          const deletedAt = new Map<string, number>();
+          for (const d of deletions) {
+            if (d.deleted_at) deletedAt.set(d.book_hash, ms(d.deleted_at));
+            // A deletion committed after stat_books was read above is returned
+            // too: the cursor moves on the pages alone and can pass it.
+            if (ms(d.updated_at) > since.getTime()) statBooks.set(d.book_hash, d);
+          }
+          if (deletedAt.size > 0) {
+            pageRows = pageRows.map((r) => {
+              const at = deletedAt.get(r.book_hash);
+              return at && r.start_time * 1000 < at
+                ? { ...r, deleted_at: new Date(at).toISOString(), deleted_at_ms: at }
+                : r;
+            });
+          }
+        }
+
+        results.statBooks = withMs([...statBooks.values()]).map((b) =>
+          b.deleted_at ? { ...b, deleted_at_ms: ms(b.deleted_at) } : b,
+        );
+        results.statPages = withMs(pageRows);
       }
 
       const dbErrors = Object.values(errors).filter((err) => err !== null);
@@ -612,7 +757,9 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: errorMsg }, { status: 500 });
       }
 
-      const response = NextResponse.json(results, { status: 200 });
+      const body = new TextEncoder().encode(JSON.stringify(results));
+      await chargeSyncPull(db, user.id, body.byteLength);
+      const response = new NextResponse(body, { headers: { 'Content-Type': 'application/json' } });
       response.headers.set('Cache-Control', 'no-store');
       response.headers.set('Pragma', 'no-cache');
       response.headers.delete('ETag');
@@ -631,6 +778,8 @@ export async function POST(req: NextRequest) {
     if (!user || !token) {
       return NextResponse.json({ error: 'Not authenticated' }, { status: 403 });
     }
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
     const body = await req.json();
     const {
       books = [],
@@ -708,6 +857,7 @@ export async function POST(req: NextRequest) {
         const mergeAgainstServer = (
           dbRec: DBSyncRecord,
           serverData: BookDataRecord,
+          original?: BookDataRecord,
         ): { update: DBSyncRecord } | { keep: BookDataRecord } => {
           const clientUpdatedAt = dbRec.updated_at ? new Date(dbRec.updated_at).getTime() : 0;
           const serverUpdatedAt = serverData.updated_at
@@ -739,6 +889,7 @@ export async function POST(req: NextRequest) {
                   | 'group_name'
                   | 'group_updated_at'
                   | 'page_count'
+                  | 'original_filename'
                 >
               > &
               Pick<DBBook, 'title' | 'author' | 'tags'>;
@@ -750,6 +901,9 @@ export async function POST(req: NextRequest) {
             const meta = resolveMetadataMerge(clientBook, serverBook, clientIsNewer);
             const group = resolveGroupMerge(clientBook, serverBook, clientIsNewer);
             const pageCount = resolvePageCountMerge(clientBook, serverBook, clientIsNewer);
+            // Import provenance only fills a blank; page-turn clocks and peers
+            // without the filename must not replace one already recorded.
+            const originalFilename = serverBook.original_filename || clientBook.original_filename;
             if (clientIsNewer) {
               // Client wins the row; graft the fresher status + cover +
               // metadata onto it (server's may be the newer one even though
@@ -767,6 +921,7 @@ export async function POST(req: NextRequest) {
               clientBook.group_name = group.group_name;
               clientBook.group_updated_at = group.group_updated_at;
               clientBook.page_count = pageCount;
+              clientBook.original_filename = originalFilename;
               return { update: clientBook };
             }
             // Only rewrite when a resolved field VALUE differs from the
@@ -780,12 +935,15 @@ export async function POST(req: NextRequest) {
             const metadataChanged = bookMetadataChanged(meta, serverBook);
             const groupChanged = bookGroupChanged(group, serverBook);
             const pageCountChanged = pageCount !== (serverBook.page_count ?? null);
+            const originalFilenameChanged =
+              (originalFilename ?? null) !== (serverBook.original_filename ?? null);
             if (
               statusChanged ||
               coverChanged ||
               metadataChanged ||
               groupChanged ||
-              pageCountChanged
+              pageCountChanged ||
+              originalFilenameChanged
             ) {
               // Server wins the row, but the client's status, cover and/or
               // metadata is the fresher one. Graft the fresher fields onto
@@ -808,13 +966,80 @@ export async function POST(req: NextRequest) {
               propagated.group_name = group.group_name;
               propagated.group_updated_at = group.group_updated_at;
               propagated.page_count = pageCount;
+              propagated.original_filename = originalFilename;
               return { update: propagated };
+            }
+            return { keep: serverData };
+          }
+          if (table === 'book_configs') {
+            // The row is LWW, but its read-aloud packs merge as a union.
+            const ttsPacks = resolveTTSPacksMerge(
+              dbRec as DBBookConfig,
+              serverData as Pick<DBBookConfig, 'tts_packs'>,
+            );
+            // An open reader sends the rows it knows: the last one it saw and
+            // its own pushes since. Any other row came from another device, so
+            // it stays even when this page turn is newer; the reader follows it
+            // or pushes again (#8129).
+            const known = (original as unknown as { baseUpdatedAts?: number[] } | undefined)
+              ?.baseUpdatedAts;
+            const staleBase = Array.isArray(known) && !known.includes(serverUpdatedAt);
+            if (clientIsNewer && !staleBase) {
+              if (ttsPacks.value) (dbRec as DBBookConfig).tts_packs = ttsPacks.value;
+              return {
+                update: keepOmittedConfigColumns(
+                  dbRec as DBBookConfig,
+                  serverData as unknown as DBBookConfig,
+                ),
+              };
+            }
+            if (ttsPacks.changed) {
+              // Server wins the row; graft the packs without touching
+              // updated_at, so no device's progress is overridden.
+              return {
+                update: {
+                  ...(serverData as unknown as DBBookConfig),
+                  tts_packs: ttsPacks.value ?? undefined,
+                },
+              };
+            }
+            return { keep: serverData };
+          }
+          if (table === 'book_notes') {
+            const clientNote = dbRec as DBBookNote;
+            const serverNote = serverData as unknown as DBBookNote;
+            if (clientIsNewer) return { update: keepOmittedNoteColumns(clientNote, serverNote) };
+            if (takesNoteAnchor(clientNote, serverNote)) {
+              return { update: { ...serverNote, crosspoint: clientNote.crosspoint } };
             }
             return { keep: serverData };
           }
           if (clientIsNewer) return { update: dbRec };
           return { keep: serverData };
         };
+
+        // A note with no row here may have one under another copy of the book,
+        // an OPDS re-download say. The insert below would stamp it now and
+        // outrank that row in dedupeLatest, so a copy no newer than it stays out.
+        const otherCopies = new Map<string, BookDataRecord>();
+        if (table === 'book_notes') {
+          const ids = [...recordsByKey.values()]
+            .filter(({ original }) => !serverRecordsMap.has(keyOf(original)))
+            .map(({ original }) => original.id as string);
+          if (ids.length > 0) {
+            const rows = (
+              (await db
+                .select(wireColumnsOf(table))
+                .from(schema.bookNotes)
+                .where(
+                  and(eq(schema.bookNotes.userId, user.id), inArray(schema.bookNotes.id, ids)),
+                )) as unknown as (BookDataRecord & DBBookNote)[]
+            ).filter((row) => row.meta_hash);
+            for (const row of dedupeLatest(rows, ['id', 'meta_hash'])) {
+              otherCopies.set(`${row.id}|${row.meta_hash}`, row);
+            }
+          }
+        }
 
         // Separate into inserts and updates
         const toInsert: DBSyncRecord[] = [];
@@ -825,10 +1050,21 @@ export async function POST(req: NextRequest) {
           const serverData = serverRecordsMap.get(keyOf(original));
 
           if (!serverData) {
-            dbRec.updated_at = new Date().toISOString();
+            const otherCopy = otherCopies.get(`${original.id}|${dbRec.meta_hash}`);
+            if (otherCopy && !outranksCopy(dbRec, otherCopy)) {
+              batchAuthoritativeRecords.push(otherCopy);
+              continue;
+            }
+            const packOnly =
+              table === 'book_configs' &&
+              (original as unknown as BookConfig).updatedAt === 0 &&
+              (dbRec as DBBookConfig).tts_packs;
+            // A pack-only seed must not outrank the reader's saved position.
+            // Keep it just above epoch so the initial since=0 pull includes it.
+            dbRec.updated_at = new Date(packOnly ? 1 : Date.now()).toISOString();
             toInsert.push(dbRec);
           } else {
-            const merged = mergeAgainstServer(dbRec, serverData);
+            const merged = mergeAgainstServer(dbRec, serverData, original);
             if ('update' in merged) toUpdate.push(merged.update);
             else batchAuthoritativeRecords.push(merged.keep);
           }
@@ -872,7 +1108,11 @@ export async function POST(req: NextRequest) {
                   toUpdate.push(dbRec);
                   continue;
                 }
-                const merged = mergeAgainstServer(dbRec, serverData);
+                const merged = mergeAgainstServer(
+                  dbRec,
+                  serverData,
+                  recordsByKey.get(keyOf(dbRec))?.original,
+                );
                 if ('update' in merged) toUpdate.push(merged.update);
                 else batchAuthoritativeRecords.push(merged.keep);
               }
@@ -999,26 +1239,40 @@ export async function POST(req: NextRequest) {
       }
 
       if (statBooks.length > 0) {
-        const rows = statBooks.map((b: StatBookRecord) => ({
+        // A row carrying deleted_at deletes the book's statistics (#7494),
+        // stamped with the server's time. Every other row leaves deleted_at out
+        // of the upsert, so a device that hasn't pulled the deletion can't undo it.
+        const now = new Date().toISOString();
+        const toStatRow = (b: StatBookRecord) => ({
           userId: user.id,
           bookHash: b.book_hash,
-          title: b.title,
-          authors: b.authors,
-          updatedAt: new Date().toISOString(),
-          deletedAt: b.deleted_at ?? null,
-        }));
-        await db
-          .insert(schema.statBooks)
-          .values(rows)
-          .onConflictDoUpdate({
-            target: [schema.statBooks.userId, schema.statBooks.bookHash],
-            set: {
-              title: sql`excluded.title`,
-              authors: sql`excluded.authors`,
-              updatedAt: sql`excluded.updated_at`,
-              deletedAt: sql`excluded.deleted_at`,
-            },
-          });
+          // KOReader's statistics database can hold a NUL in a title (#8095).
+          title: sanitizeString(b.title),
+          authors: sanitizeString(b.authors),
+          updatedAt: now,
+        });
+        const live = statBooks.filter((b) => !b.deleted_at).map(toStatRow);
+        const deleted = statBooks
+          .filter((b) => b.deleted_at)
+          .map((b) => ({ ...toStatRow(b), deletedAt: now }));
+        const target = [schema.statBooks.userId, schema.statBooks.bookHash];
+        const set = {
+          title: sql`excluded.title`,
+          authors: sql`excluded.authors`,
+          updatedAt: sql`excluded.updated_at`,
+        };
+        if (live.length > 0) {
+          await db.insert(schema.statBooks).values(live).onConflictDoUpdate({ target, set });
+        }
+        if (deleted.length > 0) {
+          await db
+            .insert(schema.statBooks)
+            .values(deleted)
+            .onConflictDoUpdate({
+              target,
+              set: { ...set, deletedAt: sql`excluded.deleted_at` },
+            });
+        }
       }
 
       if (statPages.length > 0) {
@@ -1057,6 +1311,14 @@ export async function POST(req: NextRequest) {
     }
   });
 }
+
+// Next's default body limit (1mb) rejected the single-request books push of
+// clients before #7814 for a library of ~800+ changed books. The body is parsed
+// before auth at about 4x its size in heap, so the limit stays bounded: 8mb
+// takes ~7000 books in one push.
+export const config = {
+  api: { bodyParser: { sizeLimit: '8mb' } },
+};
 
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   if (!req.url) {

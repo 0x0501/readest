@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { bookDataStoreHooks } from '@/__tests__/helpers/book-data-store-mock';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { cleanup, renderHook } from '@testing-library/react';
 
@@ -32,7 +34,7 @@ vi.mock('@/store/readerStore', () => ({
   }),
 }));
 vi.mock('@/store/bookDataStore', () => ({
-  useBookDataStore: () => ({ getBookData: () => ({}) }),
+  ...bookDataStoreHooks(() => ({ getBookData: () => ({}) })),
 }));
 vi.mock('@/utils/event', () => ({
   eventDispatcher: { onSync: vi.fn(), offSync: vi.fn(), on: vi.fn(), off: vi.fn() },
@@ -468,7 +470,7 @@ describe('iPadOS native handle drag (#6226)', () => {
     areaRect = { left: 20, top: 20, right: 980, bottom: 980, width: 960, height: 960 };
     const { result } = startDrag();
     dragToEdge(result);
-    result.current.handleTouchEnd(doc, 0);
+    result.current.handleTouchEnd();
     await advance();
     expect(h.view.next).not.toHaveBeenCalled();
     expect(result.current.turnHint).toBeNull();

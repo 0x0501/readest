@@ -26,13 +26,14 @@ const h = vi.hoisted(() => ({
   dispatchFootnote: (() => {}) as (detail: unknown) => void,
   onLinkClick: { current: null as ((event: Event) => void) | null },
   handlers: [] as EventTarget[],
+  mainView: { goTo: () => {}, renderer: new EventTarget() },
 }));
 
 vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ appService: { isMobile: false } }) }));
 vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (s: string) => s }));
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: () => ({
-    getView: () => ({ goTo: () => {} }),
+    getView: () => h.mainView,
     getViewSettings: () => h.viewSettings,
   }),
 }));
@@ -59,6 +60,7 @@ vi.mock('@/app/reader/hooks/useFoliateEvents', () => ({
 }));
 vi.mock('@/app/reader/utils/footnoteHeuristics', () => ({
   shouldCheckAsFootnote: () => false,
+  linksToDeclaredNote: () => false,
   isLinkTargetVisible: () => true,
 }));
 vi.mock('@/app/reader/utils/annotatorUtil', () => ({ drawAnnotationOverlay: () => {} }));
@@ -87,6 +89,9 @@ vi.mock('foliate-js/footnotes.js', () => {
   }
   return { FootnoteHandler };
 });
+// Layout only: the X-Ray's names (#8227) bring in stores this event mock can't serve.
+vi.mock('@/app/reader/hooks/useXRayNames', () => ({ useXRayNames: () => {} }));
+
 vi.mock('@/utils/event', () => ({
   eventDispatcher: {
     on: (name: string, cb: (e: CustomEvent) => void) => {
@@ -105,12 +110,25 @@ const popupContainer = () => document.querySelector<HTMLElement>('#popup-contain
 let cell: HTMLElement;
 let anchor: HTMLElement;
 
-/** Drive a link click in the book through to a rendered, document-backed popup. */
-const openLinkedFootnote = () => {
+/**
+ * Drive a link click in the book through to a rendered, document-backed popup.
+ * With `noteWritingMode`, the note gets a document of its own in that mode.
+ */
+const openLinkedFootnote = (noteWritingMode?: string) => {
   const href = 'text/part0012.xhtml#appendix-c';
   const view = document.createElement('div');
+  const note = noteWritingMode ? document.createElement('iframe') : null;
+  if (note) view.appendChild(note);
   Object.defineProperty(view, 'renderer', {
-    value: { viewSize: 220, setAttribute: () => {}, setStyles: () => {} },
+    value: {
+      viewSize: 220,
+      setAttribute: () => {},
+      // The popup has attached the view before styling its document.
+      setStyles: () => {
+        if (note) note.contentDocument!.body.style.writingMode = noteWritingMode!;
+      },
+      getContents: () => (note ? [{ doc: note.contentDocument!, index: 3 }] : []),
+    },
   });
   act(() => {
     h.onLinkClick.current?.(
@@ -125,6 +143,7 @@ const openLinkedFootnote = () => {
     );
     view.dispatchEvent(new CustomEvent('relocate', { detail: {} }));
   });
+  return view;
 };
 
 beforeEach(() => {
@@ -132,6 +151,7 @@ beforeEach(() => {
   h.fontFamily = 'serif';
   h.handlers.length = 0;
   h.onLinkClick.current = null;
+  h.mainView = { goTo: () => {}, renderer: new EventTarget() };
   // The book cell fills the test frame, with the note reference near its
   // top-left corner so a popup has room to open on either axis.
   cell = document.createElement('div');
@@ -150,6 +170,104 @@ afterEach(() => {
 });
 
 describe('footnote popup box (#5999)', () => {
+  test('refits an open footnote when the Notebook takes space from the book cell', async () => {
+    render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />, { container: cell });
+    cell.appendChild(anchor);
+    openLinkedFootnote();
+    const popup = popupContainer();
+    const triangle = () => cell.querySelector('.popup-triangle-inner');
+    const originalWidth = popup.getBoundingClientRect().width;
+    expect(originalWidth).toBeGreaterThan(260);
+    expect(triangle()).not.toBeNull();
+
+    cell.style.width = '260px';
+    await waitFor(() => {
+      const popupRect = popup.getBoundingClientRect();
+      const cellRect = cell.getBoundingClientRect();
+      expect(popupRect.left).toBeGreaterThanOrEqual(cellRect.left);
+      expect(popupRect.right).toBeLessThanOrEqual(cellRect.right);
+    });
+    expect(popup.getAttribute('aria-hidden')).toBe('false');
+    // The page reflowed at the new width: the noteref is no longer where the
+    // arrow was measured.
+    expect(triangle()).toBeNull();
+
+    cell.style.width = '';
+    await waitFor(() => expect(popup.getBoundingClientRect().width).toBe(originalWidth));
+    expect(triangle()).not.toBeNull();
+  });
+
+  test('leaves the footnote in place when only the cell gets shorter (#6390)', async () => {
+    // The soft keyboard shortens the cell while a note is typed under the popup.
+    cell.style.height = '760px';
+    anchor.style.top = '610px';
+    render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />, { container: cell });
+    cell.appendChild(anchor);
+    openLinkedFootnote();
+    const popup = popupContainer();
+    // Two frames run the resize observers; act flushes the renders they queue.
+    const settle = () =>
+      act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+    await settle();
+    const before = popup.getBoundingClientRect().toJSON();
+
+    cell.style.height = '400px';
+    await settle();
+
+    expect(popup.getBoundingClientRect().toJSON()).toEqual(before);
+    expect(cell.querySelector('.popup-triangle-inner')?.getAttribute('data-direction')).toBe('up');
+  });
+
+  test('closes the footnote when a panel beside the cell takes the book elsewhere', () => {
+    render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />, { container: cell });
+    cell.appendChild(anchor);
+    openLinkedFootnote();
+    const popup = popupContainer();
+    const relocate = (reason: string) =>
+      act(() => {
+        h.mainView.renderer.dispatchEvent(new CustomEvent('relocate', { detail: { reason } }));
+      });
+
+    // A pinned panel reflows the page around the noteref.
+    relocate('anchor');
+    expect(popup.getAttribute('aria-hidden')).toBe('false');
+
+    // A TOC entry, a booknote or a search result jumps the book.
+    relocate('navigation');
+    expect(popup.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  test('lets a reader use the pinned Notebook without dismissing the footnote', () => {
+    cell.style.position = 'absolute';
+    cell.style.width = '260px';
+    const notebookButton = document.createElement('button');
+    notebookButton.textContent = 'Unpin Notebook';
+    notebookButton.style.cssText = 'position:fixed;top:20px;left:270px;z-index:20;';
+    const onUnpin = vi.fn();
+    notebookButton.addEventListener('click', onUnpin);
+    document.body.appendChild(notebookButton);
+    try {
+      render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />, { container: cell });
+      cell.appendChild(anchor);
+      openLinkedFootnote();
+      const popup = popupContainer();
+
+      act(() => (document.elementFromPoint(280, 30) as HTMLElement | null)?.click());
+      expect(onUnpin).toHaveBeenCalledOnce();
+      expect(popup.getAttribute('aria-hidden')).toBe('false');
+
+      // The page, below the popup.
+      const below = popup.getBoundingClientRect().bottom + 20;
+      expect(below).toBeLessThan(cell.getBoundingClientRect().bottom);
+      act(() => (document.elementFromPoint(20, below) as HTMLElement | null)?.click());
+      expect(popup.getAttribute('aria-hidden')).toBe('true');
+    } finally {
+      notebookButton.remove();
+    }
+  });
+
   test('a short note leaves the popup with no scrollbars of its own', () => {
     render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />);
     act(() => {
@@ -230,6 +348,22 @@ describe('footnote popup box (#5999)', () => {
     expect(content.clientHeight).toBe(220);
   });
 
+  // The popup's paginator lays a note out by its own document. Sized by the
+  // book's setting instead, a vertical note's viewSize went into the height,
+  // the narrower box reflowed it, and the popup flipped size every frame
+  // (#7586).
+  test('measures a vertical note along its own axis when the book reads horizontally', () => {
+    render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />);
+    openLinkedFootnote('vertical-rl');
+
+    const content = document.querySelector<HTMLElement>('.footnote-content')!;
+    expect(content.clientWidth).toBe(220);
+    expect(getComputedStyle(content).overflowY).toBe('hidden');
+    // The cross axis is a vertical box's too, not the 88px line the book's
+    // horizontal seed gave it.
+    expect(content.clientHeight).toBeGreaterThan(content.clientWidth);
+  });
+
   // At most one scrollbar, ever: a note too long for the box scrolls along its
   // block axis, and the other axis stays clipped rather than being promoted
   // from `visible` to `auto` behind the block-axis scroll.
@@ -245,9 +379,11 @@ describe('footnote popup box (#5999)', () => {
 
     const popup = popupContainer();
     expect(popup.getAttribute('aria-hidden')).toBe('false');
-    expect(popup.scrollHeight).toBeGreaterThan(popup.clientHeight);
-    expect(popup.scrollWidth).toBeLessThanOrEqual(popup.clientWidth);
-    expect(getComputedStyle(popup).overflowX).toBe('hidden');
+    const content = popup.querySelector<HTMLElement>('.footnote-content')!;
+    expect(content.scrollHeight).toBeGreaterThan(content.clientHeight);
+    expect(content.scrollWidth).toBeLessThanOrEqual(content.clientWidth);
+    expect(getComputedStyle(content).overflowX).toBe('hidden');
+    expect(popup.scrollHeight).toBeLessThanOrEqual(popup.clientHeight);
   });
 });
 
@@ -257,9 +393,9 @@ describe('footnote popup box (#5999)', () => {
 describe('jump-to-location button placement (#5998)', () => {
   const jumpButton = () => document.querySelector<HTMLElement>('[aria-label="Jump to Location"]')!;
 
-  const cornerOfPopup = () => {
+  const cornerOfPopup = (control = jumpButton()) => {
     const popup = popupContainer().getBoundingClientRect();
-    const button = jumpButton().getBoundingClientRect();
+    const button = control.getBoundingClientRect();
     const center = { x: (button.left + button.right) / 2, y: (button.top + button.bottom) / 2 };
     return {
       vertical: center.y > (popup.top + popup.bottom) / 2 ? 'bottom' : 'top',
@@ -271,6 +407,23 @@ describe('jump-to-location button placement (#5998)', () => {
     render(<FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />);
     openLinkedFootnote();
 
+    expect(cornerOfPopup()).toEqual({ vertical: 'bottom', horizontal: 'right' });
+  });
+
+  test('mirrors Back in an RTL interface while an LTR book keeps its jump corner', () => {
+    render(
+      <div lang='ar' dir='rtl'>
+        <FootnotePopup bookKey='book-1' bookDoc={{} as BookDoc} />
+      </div>,
+    );
+    const view = openLinkedFootnote();
+    act(() => {
+      view.dispatchEvent(new CustomEvent('link', { detail: { a: anchor, href: '#second-note' } }));
+    });
+
+    const back = popupContainer().querySelector<HTMLButtonElement>('[aria-label="Back"]')!;
+    expect(cornerOfPopup(back)).toEqual({ vertical: 'top', horizontal: 'right' });
+    expect(getComputedStyle(back.querySelector('svg')!).scale).toBe('-1 1');
     expect(cornerOfPopup()).toEqual({ vertical: 'bottom', horizontal: 'right' });
   });
 

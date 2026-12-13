@@ -2,19 +2,18 @@
  * Built-in AI context dictionary (#5544).
  *
  * Explains the selection as it is used in its passage, through one of the
- * user's OpenAI-compatible custom translators. Custom translators are a
- * premium feature, so the provider is unsupported (its card hidden) without
- * premium or without such a translator.
+ * user's OpenAI-compatible custom translators.
  */
 import i18n from '@/i18n/i18n';
-import { getAccessToken, isCustomTranslatorAllowed } from '@/utils/access';
+import { getSignedInToken, isCustomTranslatorAllowed } from '@/utils/access';
 import { getTargetLang } from '@/utils/misc';
-import { getLLMTranslators } from '@/store/customTranslatorStore';
+import { findTranslationPrompt, getLLMTranslators } from '@/store/customTranslatorStore';
+import { parseNoteMarkdown } from '@/app/reader/utils/noteMarkdown';
 import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
 import type { CustomTranslator } from '@/types/translation';
 import type { DictionaryProvider } from '../types';
 import { BUILTIN_PROVIDER_IDS } from '../types';
-import { lookupInContext, type ContextEntry } from '../contextDictionary';
+import { IncompleteEntryError, lookupInContext, type ContextEntry } from '../contextDictionary';
 
 const _ = (key: string, options?: Record<string, string>) =>
   i18n.t(key, { defaultValue: key, ...options });
@@ -25,6 +24,12 @@ export const getContextTranslator = (): CustomTranslator | undefined => {
   const id = useCustomDictionaryStore.getState().settings.contextTranslatorId;
   return translators.find((t) => t.id === id) ?? translators[0];
 };
+
+export const getAITranslator = (token = getSignedInToken()) =>
+  isCustomTranslatorAllowed(token) ? getContextTranslator() : undefined;
+
+/** Whether X-Ray and the Context Dictionary have an AI to ask. */
+export const isAIAvailable = (token = getSignedInToken()): boolean => !!getAITranslator(token);
 
 const append = (parent: HTMLElement, tag: string, className: string, text: string) => {
   const el = document.createElement(tag);
@@ -40,6 +45,19 @@ const renderEntry = (container: HTMLElement, word: string, entry: ContextEntry) 
   const meta = [entry.pronunciation, entry.grammar].filter(Boolean).join(' · ');
   if (meta) append(hgroup, 'p', 'text-sm italic not-eink:opacity-75', meta);
   container.append(hgroup);
+
+  if (entry.markdown !== undefined) {
+    const content = append(
+      container,
+      'div',
+      'prose theme-dark:prose-invert max-w-none text-inherit text-[length:inherit] mt-2 ' +
+        '[&_h1]:text-lg [&_h2]:text-base [&_h3]:text-base [&_h4]:text-base ' +
+        '[&_h1]:my-3 [&_h2]:my-3 [&_h3]:my-3 [&_h4]:my-3 [&_p]:my-2',
+      '',
+    );
+    content.innerHTML = parseNoteMarkdown(entry.markdown);
+    return;
+  }
 
   append(container, 'p', 'mt-2 font-medium', entry.definition);
   if (entry.explanation) append(container, 'p', 'mt-2', entry.explanation);
@@ -69,12 +87,19 @@ export const contextProvider: DictionaryProvider = {
   kind: 'builtin',
   label: 'Context Dictionary',
   async lookup(word, ctx) {
-    if (!isCustomTranslatorAllowed(await getAccessToken())) {
-      return { ok: false, reason: 'unsupported' };
-    }
-    const translator = getContextTranslator();
+    const translator = getAITranslator();
     if (!translator) return { ok: false, reason: 'unsupported' };
     const { selection } = ctx;
+    const settings = useCustomDictionaryStore.getState().settings;
+    const savedPrompt = settings.contextPromptId
+      ? findTranslationPrompt(settings.contextPromptId)
+      : undefined;
+    const systemPrompt =
+      settings.contextPromptId === 'custom'
+        ? settings.contextSystemPrompt
+        : savedPrompt && !savedPrompt.deletedAt
+          ? savedPrompt.systemPrompt
+          : undefined;
     try {
       const entry = await lookupInContext(
         translator,
@@ -88,23 +113,45 @@ export const contextProvider: DictionaryProvider = {
           bookAuthor: selection?.bookAuthor,
         },
         ctx.signal,
+        {
+          systemPrompt,
+          maxOutputTokens: settings.contextMaxOutputTokens,
+          onUpdate: (entry) => {
+            if (ctx.signal.aborted) return;
+            ctx.container.replaceChildren();
+            renderEntry(ctx.container, word, entry);
+            ctx.onUpdate?.();
+          },
+        },
       );
       // A cache hit resolves without looking at the signal; once cancelled,
       // the container belongs to the next lookup.
       if (ctx.signal.aborted) return { ok: false, reason: 'error', message: 'aborted' };
+      ctx.container.replaceChildren();
       renderEntry(ctx.container, word, entry);
       return { ok: true, headword: entry.headword || word, sourceLabel: translator.name };
     } catch (err) {
       if (ctx.signal.aborted) return { ok: false, reason: 'error', message: 'aborted' };
+      // Registered messages (e.g. the on-device ones) are translated.
+      const message = _(err instanceof Error ? err.message : String(err));
+      if (err instanceof IncompleteEntryError) {
+        // Keep the part that arrived before the stream ended, marked as cut off.
+        append(
+          ctx.container,
+          'p',
+          'mt-2 text-sm text-error',
+          _('The answer is incomplete: {{message}}', { message }),
+        );
+        return { ok: true, headword: word, sourceLabel: translator.name };
+      }
       // Unlike a dictionary miss, a failed AI request (bad key, quota, model
       // name) is something the user has to fix, so it stays visible.
+      ctx.container.replaceChildren();
       append(
         ctx.container,
         'p',
         'text-sm text-error',
-        _('Context Dictionary failed: {{message}}', {
-          message: err instanceof Error ? err.message : String(err),
-        }),
+        _('Context Dictionary failed: {{message}}', { message }),
       );
       return { ok: true, headword: word, sourceLabel: translator.name };
     }

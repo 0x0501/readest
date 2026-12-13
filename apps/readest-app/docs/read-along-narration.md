@@ -36,6 +36,29 @@ section whose `<par>` elements each pair a text fragment
 (`clipBegin`/`clipEnd`). Those pairs are the publisher's own text-to-audio sync
 points, which is why read-along playback needs no alignment of its own.
 
+### Audio support on Linux
+
+Standard Linux CEF builds omit AAC decoding. Local narration uses Rust audio
+playback for AAC-LC and ALAC in MP4/M4A/M4B, FLAC and PCM WAV. Audio is decoded
+on a worker and sent to the system audio device; playback speed preserves
+pitch. Remote recordings and local MP3/Ogg/Opus/WebM audio retain WebView
+playback. This preserves MP3 seeking and supports Opus, which can also be
+carried in Ogg and is not supported by the native decoder. Compressed
+MP3/Ogg/Opus/WebM EPUB entries play from an in-memory blob without writing an
+extracted file to the app cache.
+
+For native playback, stored EPUB entries are read as byte windows in the book.
+DEFLATE-compressed entries are read directly through an in-memory checkpoint
+index; no extracted audio file is written to the app cache. Seeking to an
+unindexed position needs a forward decompression pass. MP4 recordings with
+metadata at the front can start without scanning the whole entry. Metadata at
+the end requires forward decompression before playback, so a large compressed
+recording can take several seconds to open. The index is released with the
+loaded recording.
+
+HE-AAC, xHE-AAC, raw ADTS AAC and DRM are not supported by the native decoder.
+MP3 remains a portable alternative for those recordings.
+
 ### Getting a narrated EPUB
 
 Commercially narrated read-along EPUBs exist but are uncommon. If you have an
@@ -116,6 +139,11 @@ Readest as usual.
    list. The choice is remembered per book; picking the narrator again returns
    to the recording.
 
+An EPUB whose audio was stripped, leaving its text and SMIL, has no recording
+to play: it offers no narrator, and Read Aloud uses a synthetic voice (#8598).
+One that shares its Audiobookshelf item with the audiobook streams that instead
+(see below).
+
 Two behaviours worth knowing:
 
 - **The highlight follows the recording exactly.** Media Overlays time whole
@@ -124,6 +152,10 @@ Two behaviours worth knowing:
   read-alongs, and what Storyteller produces at its finest granularity) gives
   true word-by-word highlighting for free. Readest does not interpolate word
   positions inside a clip, so the highlight can never drift out of sync.
+- **The transcript, the media notification and Highlight Current Sentence use
+  sentences.** Clips that time words or phrases are joined into the sentence
+  they make up, the one a synthesized voice would read (#8589). A clip that
+  holds a sentence or more is left as the publisher cut it.
 - **Paired audiobooks do not highlight text.** A separate audiobook has no
   sentence or word timings, so highlighting a whole mapped chapter would be
   misleading. Readest instead maps the current page proportionally into that
@@ -141,13 +173,69 @@ Two behaviours worth knowing:
   text span.
 - **Sentence-by-sentence and A-B repeat step by par.** Both modes stop or
   loop at mark boundaries, and a recording's marks are whatever the publisher
-  timed, so word-level SMIL pauses after every word. Paired audiobooks, whose
+  timed, so word-level SMIL pauses after every word. Previous and next sentence
+  step by par too. Paired audiobooks, whose
   marks are whole chapters, hide both controls.
 - **Unnarrated sections are skipped.** Publishers routinely leave front matter,
   indexes and notes out of the recording. Playback steps over those sections
   rather than stalling on silence; starting Read Aloud in unnarrated front
   matter jumps forward to the first narrated section. To have those sections
   read too, choose a synthetic voice.
+
+### Read-aloud EPUBs on Audiobookshelf
+
+An Audiobookshelf item that holds an audiobook and an EPUB shows as two
+library books: the audiobook, which opens in the player, and the EPUB, which
+opens in the reader (#8483). When that EPUB's Media Overlays are a recording of
+the item's audiobook, for example a Storyteller read-aloud EPUB made from it,
+the EPUB shares the item's listening position (#8484):
+
+- **Opening the EPUB** after an Audiobookshelf client played on moves the
+  reader to the sentence playing at the server's position. That happens when
+  the server's row is newer than this device's reading (the usual newest-wins
+  rule) and its position moved since this device last pushed or followed it.
+  When the server's reading position also moved, into a section without
+  narration (an appendix another device read on into), the reader goes there
+  instead: only reading puts it there, and reading there leaves the listening
+  position behind.
+- **Reading** pushes the first narrated sentence on the page as the listening
+  position, with the reading position. **Read Aloud** pushes the sentence it is
+  playing, so pausing it and resuming in another client continues there.
+- **Pages without narration** (cover, contents, colophon) push no listening
+  position, and neither does a page that already shows it, so opening the
+  book never rewinds a listener to the top of their page.
+
+`src/services/audiobookshelf/overlayTimeline.ts` places each SMIL clip on the
+audiobook's timeline. SMIL clips are timed from the start of their own audio
+file, so the files are laid end to end, sorted by name with numbers compared
+as numbers, each as long as its last clip reaches. That is how Storyteller
+splits and names them, and it stretches each file's clips to cover the file.
+A file that ends up within half a second of one of the audiobook's chapter or
+track starts is moved to it: a copied AAC file runs up to one audio frame past
+its chapter, 0.7 seconds over 60 chapters. The timeline is used only when its length is within 3 seconds of the item's
+audiobook, the tolerance Storyteller allows when mapping its own read-aloud
+EPUBs. An EPUB aligned to another recording, or one that left out a chapter
+(Storyteller 2 drops audio that matched no text, such as opening credits),
+syncs its reading position only.
+
+#### Without the audio in the EPUB
+
+The EPUB doesn't need its own copy of the audio (#8598). With the audio files
+removed and the text and SMIL kept, it syncs as above, and **Read Aloud streams
+the item's audiobook** while it highlights the text the SMIL times.
+
+`src/services/audiobookshelf/overlayRecording.ts` finds that recording when Read
+Aloud starts: the item's tracks and where each SMIL audio file starts in them.
+`loadMediaOverlaySection` then moves each clip to its place in the audiobook,
+so the whole book plays from one `MultiTrackNarrationClock`, as an
+Audiobookshelf pairing does, with no reload between chapters. An audiobook
+downloaded for offline listening is not used.
+
+A synthetic voice reads instead when, as Read Aloud starts, the audiobook's
+length doesn't match, the server can't be reached or doesn't answer within 15 s,
+or the app can't decode a codec the server names for its tracks (AAC on standard
+Linux builds, ALAC and Dolby in Chromium). Once the audiobook plays, a failure
+stops Read Aloud, as with any other recording.
 
 ### How it works
 
@@ -161,7 +249,7 @@ Embedded Media Overlay support lives in `src/services/tts/mediaOverlay/`:
 | File | Role |
 | --- | --- |
 | `parseSmil.ts` | Pure SMIL parsing: `parseSmilClock` (SMIL clock values) and `parseSmil` (walks `<body>`/`<seq>`/`<par>` in document order, resolving hrefs against the SMIL file). |
-| `MediaOverlaySection.ts` | Per-section index: resolves each par's text fragment to a DOM `Range` in the section document, groups pars into blocks by nearest block-level ancestor, and builds the SSML the controller consumes. |
+| `MediaOverlaySection.ts` | Per-section index: resolves each par's text fragment to a DOM `Range` in the section document, groups pars into blocks by nearest block-level ancestor, joins word- and phrase-level pars into `sentences`, and builds the SSML the controller consumes. |
 | `MediaOverlayTTS.ts` | Stands in for foliate's `TTS`. Same navigation surface (`start`/`resume`/`next`/`prev`/`nextMark`/`prevMark`/`from`/`setMark`/`getLastRange`), but marks come from the par list. |
 | `MediaOverlayClient.ts` | `implements TTSClient`. Plays clips off one `HTMLMediaElement`, emitting a `boundary` as each par becomes audible. |
 
@@ -269,7 +357,19 @@ reader's own highlight style.
 - **Mobile Tauri** plays narration through `NativeNarrationPlayer`: AVPlayer on
   iOS and ExoPlayer on Android. Paired audiobooks are streamed directly from
   their local path, or by `http(s)` URL for an Audiobookshelf pairing (through
-  the loopback media proxy on Android). Desktop Tauri streams its asset URL
+  the loopback media proxy on Android). JS owns moving through the book, but
+  Android can suspend the WebView under screen lock while ExoPlayer plays on,
+  so once a section's last audio file is playing, the next section's first
+  file is queued in ExoPlayer's playlist and played without JS. When JS runs
+  again, `NativeNarrationPlayer.sync()` reads where the player got to (or the
+  item it ended on): clips of a file it played past are skipped, and the next
+  section joins the queued file where it is instead of reloading it (#7193).
+  A rollover event only prompts that read, since a late one can name an index
+  the next queue has reused. A suspended WebView would also hear a headset's
+  Play or Pause only once it wakes, so while the session reports
+  `nativePlayout` (playing, or paused in place) `MediaPlaybackService` starts
+  and stops ExoPlayer itself, and the WebView repeats the command when it gets
+  the event (#8141). Desktop Tauri streams its asset URL
   through `HTMLAudioElement`, an Audiobookshelf pairing through the proxy; web
   uses a blob URL.
 
@@ -278,7 +378,8 @@ reader's own highlight style.
 A book that carries embedded narration shows a headphones badge on its library
 cover.
 `Book.hasNarration` is set at import time (`importBook` in
-`src/services/bookService.ts`) because the library list never opens the file. It
+`src/services/bookService.ts`) when the file holds audio its overlays name
+(`hasEmbeddedNarration`), because the library list never opens the file. It
 is derived from the file on every import, like `format`, so it needs none of the
 field-level LWW timestamps that user-editable book fields carry.
 

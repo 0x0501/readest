@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,8 +9,9 @@ vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ appService: { hasSafeAreaInset: false } }),
 }));
 
+const readerState = vi.hoisted(() => ({ hoveredBookKey: '', setParagraphBar: () => {} }));
 vi.mock('@/store/readerStore', () => ({
-  useReaderStore: () => ({ hoveredBookKey: '' }),
+  useReaderStore: () => readerState,
 }));
 
 vi.mock('@/hooks/useResponsiveSize', () => ({

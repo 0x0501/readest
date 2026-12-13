@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 vi.mock('@/libs/auth/verify', () => ({
   validateUserAndToken: vi.fn().mockResolvedValue({ user: { id: 'user-1' }, token: 'tok' }),
 }));

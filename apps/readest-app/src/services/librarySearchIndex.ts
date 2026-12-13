@@ -12,26 +12,32 @@ import { foldValue } from '@/utils/containsSearch';
  * Bump SEARCH_INDEX_VERSION whenever text extraction or folding changes so
  * stale caches rebuild on the next search.
  */
-export const SEARCH_INDEX_VERSION = 2;
+export const SEARCH_INDEX_VERSION = 3;
 
 // Maximal folding (caseless + diacriticless) with the default locale: any
 // occurrence under any stricter search config folds into an occurrence in
 // this form, so a LIKE over the folded needle is a superset prefilter for
 // contains/whole-words. The production matcher on the original text remains
-// the final arbiter of matches and offsets.
+// the final arbiter of matches and offsets. Turkish and Azerbaijani lowercase
+// I to ı, which the default locale leaves apart from i, so ı folds to i too
+// (#8393).
 const FOLD_OPTIONS = { matchCase: false, matchDiacritics: false };
+const foldForPrefilter = (value: string) => foldValue(value, FOLD_OPTIONS).replace(/ı/g, 'i');
 
 type IndexAppService = Pick<AppService, 'openDatabase'>;
 
 export interface SearchIndexMeta {
-  updatedAt: number;
+  // Size of the book file the index was built from, kept in the `updated_at`
+  // column, which held book.updatedAt until every progress save made it stale
+  // (#7584).
+  fileSize: number;
   version: number;
   totalSections: number;
   complete: boolean;
   // Hash of the TOC the node tree was built from. The TOC can change without
   // the book file changing (nav.json enrichment via hydrateBookNav, future
   // manual TOC edits), so node freshness is tracked separately from
-  // (updatedAt, version).
+  // (fileSize, version).
   navHash: string;
 }
 
@@ -68,7 +74,7 @@ export const readSearchIndexMeta = async (db: DatabaseService): Promise<SearchIn
   const row = rows[0];
   if (!row) return null;
   return {
-    updatedAt: row.updated_at,
+    fileSize: row.updated_at,
     version: row.version,
     totalSections: row.total_sections,
     complete: row.complete === 1,
@@ -76,25 +82,55 @@ export const readSearchIndexMeta = async (db: DatabaseService): Promise<SearchIn
   };
 };
 
-export const isSearchIndexFresh = (meta: SearchIndexMeta | null, book: Book): boolean =>
+// Not keyed on book.updatedAt: every progress save restamps it (#7584). The
+// book directory is named by the file's content hash, but a book imported in
+// place is read from the user's own file, which can be edited without a new
+// hash, so the file size must still match. With no local file to compare
+// (`fileSize` null), the index is all there is.
+export const isSearchIndexFresh = (
+  meta: SearchIndexMeta | null,
+  fileSize: number | null,
+): boolean =>
   !!meta &&
   meta.complete &&
   meta.version === SEARCH_INDEX_VERSION &&
-  meta.updatedAt === book.updatedAt;
+  (fileSize == null || meta.fileSize === fileSize);
 
+export interface StoredSearchIndex {
+  sections: Set<number>;
+  nodes: number;
+}
+
+// Returns what an earlier build of the same file, version and TOC stored
+// before it was interrupted (#8114): the build only needs the rest. Anything
+// else starts over.
 export const beginSearchIndex = async (
   db: DatabaseService,
-  book: Book,
+  fileSize: number,
   totalSections: number,
   navHash: string,
-): Promise<void> => {
+): Promise<StoredSearchIndex> => {
+  const meta = await readSearchIndexMeta(db);
+  if (
+    meta?.version === SEARCH_INDEX_VERSION &&
+    meta.fileSize === fileSize &&
+    meta.totalSections === totalSections &&
+    meta.navHash === navHash
+  ) {
+    const rows = await db.select<{ idx: number }>('SELECT idx FROM search_sections');
+    const [nodes] = await db.select<{ count: number }>(
+      'SELECT COUNT(*) AS count FROM search_nodes',
+    );
+    return { sections: new Set(rows.map(({ idx }) => idx)), nodes: Number(nodes?.count ?? 0) };
+  }
   await db.execute('DELETE FROM search_sections');
   await db.execute('DELETE FROM search_nodes');
   await db.execute('DELETE FROM search_meta');
   await db.execute(
     'INSERT INTO search_meta (id, updated_at, version, total_sections, complete, nav_hash) VALUES (1, ?, ?, ?, 0, ?)',
-    [book.updatedAt, SEARCH_INDEX_VERSION, totalSections, navHash],
+    [fileSize, SEARCH_INDEX_VERSION, totalSections, navHash],
   );
+  return { sections: new Set(), nodes: 0 };
 };
 
 // DELETE+INSERT rather than UPDATE: Tantivy-era wasm builds have a known
@@ -105,7 +141,7 @@ export const writeSearchIndexSection = async (
   label: string,
   text: string,
 ): Promise<void> => {
-  const folded = foldValue(text, FOLD_OPTIONS);
+  const folded = foldForPrefilter(text);
   await db.execute('DELETE FROM search_sections WHERE idx = ?', [idx]);
   await db.execute('INSERT INTO search_sections (idx, label, text, folded) VALUES (?, ?, ?, ?)', [
     idx,
@@ -221,15 +257,21 @@ export const buildSearchIndexNodes = (
   return nodes;
 };
 
+// Rows per INSERT: each statement is a round trip, which a 6,020-entry TOC
+// paid one entry at a time (#8398). 100 rows bind 700 parameters, under
+// SQLite's historical limit of 999.
+const NODES_PER_INSERT = 100;
+
 export const writeSearchIndexNodes = async (
   db: DatabaseService,
   nodes: SearchIndexNode[],
 ): Promise<void> => {
   await db.execute('DELETE FROM search_nodes');
-  for (const node of nodes) {
+  for (let start = 0; start < nodes.length; start += NODES_PER_INSERT) {
+    const chunk = nodes.slice(start, start + NODES_PER_INSERT);
     await db.execute(
-      'INSERT INTO search_nodes (node_id, parent_id, ord, depth, label, section_start, section_end) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [
+      `INSERT INTO search_nodes (node_id, parent_id, ord, depth, label, section_start, section_end) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ')}`,
+      chunk.flatMap((node) => [
         node.nodeId,
         node.parentId,
         node.ord,
@@ -237,7 +279,7 @@ export const writeSearchIndexNodes = async (
         node.label,
         node.sectionStart,
         node.sectionEnd,
-      ],
+      ]),
     );
   }
 };
@@ -256,7 +298,7 @@ export const loadSearchIndexCandidates = (
   db: DatabaseService,
   query: string,
 ): Promise<SearchIndexSection[]> => {
-  const folded = foldValue(query, FOLD_OPTIONS);
+  const folded = foldForPrefilter(query);
   if (!folded) return loadSearchIndexSections(db);
   return db.select<SectionRow>(
     "SELECT idx, label, text FROM search_sections WHERE COALESCE(folded, text) LIKE ? ESCAPE '\\' ORDER BY idx",

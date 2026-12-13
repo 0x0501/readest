@@ -3,7 +3,7 @@ import { withDb } from '@/libs/db';
 import {
   authenticateDevice,
   BOOK_HASH,
-  linkedBook,
+  resolveDocument,
   linkCopy,
   parseConfigProgress,
   PERCENT_PAGES,
@@ -44,7 +44,7 @@ export async function PUT(request: Request) {
 
   try {
     const saved = await withDb(async (db) => {
-      const linked = await linkedBook(db, userId, document);
+      const linked = await resolveDocument(db, userId, document);
       if (linked.error) throw linked.error;
       const newLink = linked.bookHash ? null : await linkCopy(db, userId, document, metadata);
       if (newLink?.error) throw newLink.error;

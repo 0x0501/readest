@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, test } from 'vitest';
 import {
   mergeNotes,
@@ -5,6 +6,8 @@ import {
   mergeBookMetadata,
   isRemoteBookMetadataNewer,
   shouldApplyRemoteBookMetadata,
+  isRemoteBookMissingLocally,
+  resolvePublishedBook,
 } from '@/services/sync/file/merge';
 import type { Book, BookConfig, BookNote } from '@/types/book';
 import type { RemoteBookConfig } from '@/services/sync/file/wire';
@@ -141,6 +144,33 @@ describe('mergeBookConfig (LWW scalars + CRDT notes)', () => {
   });
 });
 
+describe('mergeBookConfig read-aloud packs', () => {
+  test('unions both sides even when the remote config is older', () => {
+    // Recording audio never bumps updatedAt (it must not move progress), so
+    // the side that wins the scalar race may lack the other side's packs.
+    const local = {
+      updatedAt: 200,
+      booknotes: [],
+      ttsPacks: { webdav: ['1-a.mp3'] },
+    } as BookConfig;
+    const r = envelope({ config: { updatedAt: 100 }, ttsPacks: { webdav: ['2-b.mp3'], s3: [] } });
+    expect(mergeBookConfig(local, r).config.ttsPacks).toEqual({
+      webdav: ['1-a.mp3', '2-b.mp3'],
+      s3: [],
+    });
+  });
+
+  test('a newer remote without packs keeps the local ones', () => {
+    const local = {
+      updatedAt: 100,
+      booknotes: [],
+      ttsPacks: { webdav: ['1-a.mp3'] },
+    } as BookConfig;
+    const r = envelope({ config: { updatedAt: 200 } });
+    expect(mergeBookConfig(local, r).config.ttsPacks).toEqual({ webdav: ['1-a.mp3'] });
+  });
+});
+
 // Issue #5716: the count is the only viewSettings key that crosses devices.
 describe('mergeBookConfig reference page count (issue #5716)', () => {
   test('adopts a peer count into viewSettings when this device has none', () => {
@@ -202,6 +232,61 @@ describe('mergeBookConfig reference page count (issue #5716)', () => {
     const local: BookConfig = { updatedAt: 50, booknotes: [] };
     const { config } = mergeBookConfig(local, envelope({ config: { updatedAt: 100 } }));
     expect(config.viewSettings).toBeUndefined();
+  });
+});
+
+// Issue #8245: a book's own custom CSS crosses devices on its own clock,
+// stamped when the user applies it. The config's updatedAt moves with every
+// page turn, so it can't say which device changed the CSS last.
+describe('mergeBookConfig book stylesheets (issue #8245)', () => {
+  const stylesheets = {
+    userStylesheet: 'img { display: none; }',
+    userUIStylesheet: '.footer { opacity: 0; }',
+    userStylesheetsUpdatedAt: 200,
+  };
+
+  test('adopts a peer’s later CSS even when the local config is newer', () => {
+    const local = {
+      updatedAt: 500,
+      booknotes: [],
+      viewSettings: {
+        defaultFontSize: 14,
+        userStylesheet: '',
+        userUIStylesheet: '',
+        userStylesheetsUpdatedAt: 100,
+      },
+    } as unknown as BookConfig;
+    const r = envelope({ config: { updatedAt: 100 }, userStylesheets: stylesheets });
+    const { config } = mergeBookConfig(local, r);
+    expect(config.viewSettings).toMatchObject(stylesheets);
+    expect(config.viewSettings!.defaultFontSize).toBe(14);
+  });
+
+  test('keeps the local CSS when the peer’s is older or equal', () => {
+    for (const localAt of [300, 200]) {
+      const local = {
+        updatedAt: 50,
+        booknotes: [],
+        viewSettings: {
+          userStylesheet: 'p {}',
+          userUIStylesheet: '',
+          userStylesheetsUpdatedAt: localAt,
+        },
+      } as unknown as BookConfig;
+      const r = envelope({ config: { updatedAt: 100 }, userStylesheets: stylesheets });
+      expect(mergeBookConfig(local, r).config.viewSettings!.userStylesheet).toBe('p {}');
+    }
+  });
+
+  test('a peer that never stamped its CSS leaves the local CSS alone', () => {
+    const local = {
+      updatedAt: 50,
+      booknotes: [],
+      viewSettings: { userStylesheet: 'p {}', userUIStylesheet: '' },
+    } as unknown as BookConfig;
+    const { config } = mergeBookConfig(local, envelope({ config: { updatedAt: 100 } }));
+    expect(config.viewSettings!.userStylesheet).toBe('p {}');
+    expect(config.viewSettings).not.toHaveProperty('userStylesheetsUpdatedAt');
   });
 });
 
@@ -547,6 +632,54 @@ describe('mergeBookMetadata metadataUpdatedAt clock (issue #5438)', () => {
     const local = { hash: 'h', title: 'L', author: 'A', updatedAt: 9 } as Book;
     const remote = { hash: 'h', title: 'R', author: 'A', updatedAt: 1 } as Book;
     expect(mergeBookMetadata(local, remote).title).toBe('L');
+  });
+});
+
+describe('original filename reconciliation', () => {
+  const local: Book = {
+    hash: 'pdf-hash',
+    format: 'PDF',
+    title: 'PowerPoint Presentation',
+    sourceTitle: 'Local managed title',
+    author: 'Author',
+    createdAt: 1,
+    updatedAt: 200,
+    metadataUpdatedAt: 100,
+  };
+  const remote: Book = {
+    ...local,
+    title: 'Device Manual',
+    sourceTitle: 'Remote managed title',
+    originalFilename: 'Device Manual.PDF',
+  };
+
+  test.each([
+    ['mergeBookMetadata', mergeBookMetadata],
+    ['resolvePublishedBook', resolvePublishedBook],
+  ] as const)('%s fills missing provenance without changing title, managed path, or clocks', (_name, merge) => {
+    expect(merge(local, remote)).toEqual({ ...local, originalFilename: 'Device Manual.PDF' });
+    expect(local.originalFilename).toBeUndefined();
+  });
+
+  test.each([
+    ['mergeBookMetadata', mergeBookMetadata],
+    ['resolvePublishedBook', resolvePublishedBook],
+  ] as const)('%s preserves an existing filename and does not invent absent provenance', (_name, merge) => {
+    const named = { ...local, originalFilename: 'Original.pdf' };
+    expect(merge(named, remote)).toEqual(named);
+    expect(merge(local, { ...remote, originalFilename: undefined })).toEqual(local);
+  });
+
+  test('Full Sync repairs missing provenance once, without requiring newer clocks', () => {
+    expect(isRemoteBookMissingLocally(local, remote)).toBe(true);
+    const repaired = mergeBookMetadata(local, remote);
+    expect(isRemoteBookMissingLocally(repaired, remote)).toBe(false);
+    expect(shouldApplyRemoteBookMetadata(local, remote)).toBe(false);
+    expect(isRemoteBookMissingLocally(local, { ...remote, originalFilename: undefined })).toBe(
+      false,
+    );
+    expect(isRemoteBookMissingLocally({ ...local, deletedAt: 300 }, remote)).toBe(false);
+    expect(isRemoteBookMissingLocally(local, { ...remote, deletedAt: 300 })).toBe(false);
   });
 });
 

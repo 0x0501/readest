@@ -4,12 +4,16 @@ import { FaSearch, FaChevronDown } from 'react-icons/fa';
 import { IoMdCloseCircle } from 'react-icons/io';
 import { MdDeleteOutline } from 'react-icons/md';
 
+import { getDirFromUILanguage } from '@/utils/rtl';
 import { useEnv } from '@/context/EnvContext';
 import { useSettingsStore } from '@/store/settingsStore';
-import { useBookDataStore } from '@/store/bookDataStore';
+import { useBookDataStore, useBookConfig, useBookData } from '@/store/bookDataStore';
+import { getBookProgress } from '@/store/readerProgressStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useTranslation } from '@/hooks/useTranslation';
+import { eventDispatcher } from '@/utils/event';
+import { matchesShortcut } from '@/utils/shortcutKeys';
 import {
   createLibrarySearchSession,
   resolveSearchResultCfis,
@@ -17,6 +21,7 @@ import {
   type LibrarySearchSession,
 } from '@/services/librarySearchService';
 import { BookSearchConfig, BookSearchMatch, BookSearchResult } from '@/types/book';
+import type { FoliateView } from '@/types/view';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { debounce } from '@/utils/debounce';
 import { isCJKStr } from '@/utils/lang';
@@ -31,6 +36,19 @@ const SEARCH_HISTORY_KEY = 'search-history';
 const LEGACY_SEARCH_CACHE_DIR = 'search';
 let legacySearchCacheCleared = false;
 const MAX_SEARCH_HISTORY = 10;
+// Each publish re-renders the reader and the results list, and those redo
+// work over every result so far. Publishing per chapter made a search in a
+// long book cost chapters × results (#7584), so a running search publishes
+// its progress and results at most this often.
+const PUBLISH_INTERVAL_MS = 250;
+
+// Closing the sidebar unmounts SearchBar, but only closing the reader releases
+// the view. A view shows the book it opened for its whole life, so key the
+// saved results to the view.
+const completedSearches = new WeakMap<
+  FoliateView,
+  { queryKey: string; results: BookSearchResult[] }
+>();
 
 interface SearchBarProps {
   isVisible: boolean;
@@ -42,9 +60,10 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
   const _ = useTranslation();
   const { envConfig, appService } = useEnv();
   const { settings } = useSettingsStore();
-  const { getBookData } = useBookDataStore();
-  const { getConfig, setConfig, saveConfig } = useBookDataStore();
-  const { getView, getProgress, getViewSettings } = useReaderStore();
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const setConfig = useBookDataStore((s) => s.setConfig);
+  const saveConfig = useBookDataStore((s) => s.saveConfig);
+  const { getView, getViewSettings } = useReaderStore();
   const { setSearchTerm, setSearchResults, setSearchProgress, setSearchError } = useSidebarStore();
   const { getSearchNavState, getSearchStatus, setSearchStatus } = useSidebarStore();
   const viewSettings = getViewSettings(bookKey);
@@ -116,9 +135,8 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
     },
     [],
   );
-  const config = getConfig(bookKey)!;
-  const bookData = getBookData(bookKey)!;
-  const progress = getProgress(bookKey);
+  const config = useBookConfig(bookKey)!;
+  const bookData = useBookData(bookKey)!;
   const searchMode = (config.searchConfig as BookSearchConfig).mode;
 
   const iconSize12 = useResponsiveSize(12);
@@ -139,6 +157,8 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
       };
       if (!appService?.isMobile) {
         inputRef.current.focus();
+        // Select any existing term so typing replaces it right away.
+        inputRef.current.select();
       }
     }
     if (isVisible && searchTerm) {
@@ -155,13 +175,47 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
         } else {
           onHideSearchBar();
         }
+      } else if (isVisible && matchesShortcut(e, ['ctrl+f', 'cmd+f'])) {
+        // Exactly Ctrl/Cmd+F again while the search bar is up: select the current term
+        // so typing replaces it without clearing first. Only this Find chord: a
+        // rebound Search in Book key may be a character typed into the field,
+        // and the shortcut layer handles it everywhere else. The bar stays
+        // mounted while hidden, so guard on visibility to leave Find alone.
+        if (!appService?.isMobile) {
+          e.preventDefault();
+          inputRef.current?.focus();
+          inputRef.current?.select();
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [onHideSearchBar]);
+  }, [onHideSearchBar, appService, isVisible]);
+
+  // Ctrl+F issued while focus is elsewhere (book iframe, sidebar buttons)
+  // reaches the shortcut layer, which re-opens the search bar via a
+  // 'search-term' event with a null term. Select the current term so typing
+  // replaces it without clearing first.
+  useEffect(() => {
+    const onSelectRequest = (event: CustomEvent) => {
+      const { term } = (event.detail ?? {}) as { term?: string | null };
+      if (term === null && !appService?.isMobile) {
+        const input = inputRef.current;
+        // When the input already holds focus the keydown handler above has
+        // selected the term already; re-selecting here (SideBar emits this
+        // event 100 ms later) would swallow whatever was typed meanwhile.
+        if (!input || document.activeElement === input) return;
+        input.focus();
+        input.select();
+      }
+    };
+    eventDispatcher.on('search-term', onSelectRequest);
+    return () => {
+      eventDispatcher.off('search-term', onSelectRequest);
+    };
+  }, [appService]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
@@ -188,7 +242,6 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
 
   const handleSearch = useCallback(
     async (term: string) => {
-      console.log('searching for:', term);
       const book = bookData.book;
       if (!book || !appService) return;
 
@@ -198,7 +251,35 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
       // `config` is stale by one change. getConfig reflects the just-set value.
       const searchConfig = getConfig(bookKey)!.searchConfig as BookSearchConfig;
 
+      // Progress can be null before the first relocate. Section search then
+      // falls back to the whole book until a current section is available.
+      const sectionIndex =
+        searchConfig.scope === 'section' ? getBookProgress(bookKey)?.section.current : undefined;
+      const queryKey = JSON.stringify([
+        bookKey,
+        term,
+        searchConfig.scope,
+        sectionIndex,
+        searchConfig.mode,
+        searchConfig.matchCase,
+        searchConfig.matchDiacritics,
+        searchConfig.nearbyWords,
+      ]);
+      // In parallel read one SearchBar serves both books: stop the other
+      // book's search even when this one's results are reused.
       searchControllerRef.current?.abort();
+      const view = getView(bookKey);
+      const cached = view && completedSearches.get(view);
+      if (
+        cached &&
+        cached.queryKey === queryKey &&
+        getSearchStatus(bookKey) === 'completed' &&
+        getSearchNavState(bookKey).searchResults === cached.results
+      ) {
+        return;
+      }
+
+      console.log('searching for:', term);
       const controller = new AbortController();
       searchControllerRef.current = controller;
       const session = (searchSessionRef.current ??= createLibrarySearchSession(appService));
@@ -208,16 +289,51 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
       setSearchError(bookKey, null);
       getView(bookKey)?.clearSearch();
 
-      // progress is null until the book emits its first relocate event, so a
-      // search fired right after opening has no current section to scope to.
-      // Fall back to searching the whole book rather than throwing.
-      const sectionIndex = searchConfig.scope === 'section' ? progress?.section.current : undefined;
-
       const results: BookSearchResult[] = [];
+      let completedResults: BookSearchResult[] | null = null;
+      let hasUnresolvedMatches = false;
       const stopped = () =>
         controller.signal.aborted ||
         getSearchStatus(bookKey) === 'terminated' ||
         queuedSearchTerm.current !== term;
+      let progress = 0;
+      let progressChanged = false;
+      let resultsChanged = false;
+      let rendering = false;
+      let nextPublishAt = -Infinity;
+      let flushTimer: ReturnType<typeof setTimeout> | undefined;
+      const flush = async () => {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+        if (stopped()) return;
+        const publishedAt = performance.now();
+        if (progressChanged) setSearchProgress(bookKey, progress);
+        if (resultsChanged) setSearchResults(bookKey, [...results]);
+        progressChanged = resultsChanged = false;
+        // The store re-renders the reader before the next task, and that render
+        // grows with the results. Start the interval once it is done, and make
+        // it at least as long: timed from the publish, a render longer than the
+        // interval used it all up, and every chapter published (#8114).
+        rendering = true;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        rendering = false;
+        const renderedAt = performance.now();
+        nextPublishAt = renderedAt + Math.max(PUBLISH_INTERVAL_MS, renderedAt - publishedAt);
+        if (progressChanged || resultsChanged) {
+          flushTimer ??= setTimeout(flush, nextPublishAt - renderedAt);
+        }
+      };
+      // Inside the interval, flush when it ends rather than at the next event:
+      // the next chapter can take seconds to search.
+      const publish = async () => {
+        if (rendering || (!progressChanged && !resultsChanged)) return;
+        const wait = nextPublishAt - performance.now();
+        if (wait > 0) {
+          flushTimer ??= setTimeout(flush, wait);
+          return;
+        }
+        await flush();
+      };
 
       try {
         for await (const event of searchLibraryBooks(appService, [book], term, {
@@ -232,7 +348,8 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
         })) {
           if (stopped()) return;
           if (event.type === 'progress') {
-            setSearchProgress(bookKey, event.bookProgress);
+            progress = event.bookProgress;
+            progressChanged = true;
           } else if (event.type === 'result') {
             // Results carry text-offset locators; resolve them to CFIs section
             // by section so the list and in-page highlights can address the DOM.
@@ -245,7 +362,10 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
             const subitems: BookSearchMatch[] = [];
             event.result.subitems.forEach((match, index) => {
               const entry = resolved[index];
-              if (!entry) return;
+              if (!entry) {
+                hasUnresolvedMatches = true;
+                return;
+              }
               subitems.push({
                 cfi: entry.cfi,
                 ...(entry.cfis ? { cfis: entry.cfis } : {}),
@@ -254,7 +374,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
             });
             if (subitems.length) {
               results.push({ index: event.result.index, label: event.result.label, subitems });
-              setSearchResults(bookKey, [...results]);
+              resultsChanged = true;
             }
           } else if (event.type === 'book-error' || event.type === 'book-skipped') {
             const code = event.type === 'book-error' ? event.code : undefined;
@@ -280,15 +400,17 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
             setSearchProgress(bookKey, 1);
             return;
           } else if (event.type === 'book-completed') {
+            completedResults = [...results];
             setSearchStatus(bookKey, 'completed');
-            setSearchResults(bookKey, [...results]);
+            setSearchResults(bookKey, completedResults);
             setSearchProgress(bookKey, 1);
+            progressChanged = resultsChanged = false;
             if (results.length > 0) {
               addToHistory(term);
             }
             console.log('search done');
           }
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          await publish();
         }
 
         // Replay the resolved matches through the view so every CFI gets its
@@ -300,6 +422,9 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
             if (item === 'done') break;
           }
         }
+        if (!stopped() && !hasUnresolvedMatches && currentView && completedResults) {
+          completedSearches.set(currentView, { queryKey, results: completedResults });
+        }
       } catch (err) {
         if (controller.signal.aborted) return;
         console.error('search failed:', err);
@@ -307,16 +432,22 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
         setSearchResults(bookKey, []);
         setSearchStatus(bookKey, 'completed');
         setSearchProgress(bookKey, 1);
+      } finally {
+        // A flush left over from an ended search must not write over its
+        // final or error state.
+        progressChanged = resultsChanged = false;
+        clearTimeout(flushTimer);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      progress,
       bookKey,
       bookData,
       appService,
       getConfig,
       getView,
+      getSearchNavState,
+      getSearchStatus,
       setSearchResults,
       setSearchProgress,
       setSearchError,
@@ -326,7 +457,9 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
 
   const resetSearch = useCallback(() => {
     searchControllerRef.current?.abort();
-    setSearchResults(bookKey, []);
+    // null, not []: no search ran, so the sidebar keeps the table of contents
+    // instead of reading an empty array as "No results found".
+    setSearchResults(bookKey, null);
     view?.clearSearch();
   }, [bookKey, view, setSearchResults]);
 
@@ -344,7 +477,10 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
   );
 
   return (
-    <div className='relative flex flex-col gap-3 p-2'>
+    <div
+      className='relative flex flex-col gap-3 p-2'
+      dir={getDirFromUILanguage() === 'rtl' ? 'rtl' : 'ltr'}
+    >
       <div className='bg-base-100 flex h-8 items-center rounded-lg'>
         <div className='absolute ps-3'>
           <FaSearch size={iconSize16} className='text-base-content/50' />
@@ -363,7 +499,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
                 ? _('Words to find near each other')
                 : _('Search...')
           }
-          className='search-input w-full bg-transparent p-2 pr-0 ps-10 font-sans text-sm font-light focus:outline-hidden'
+          className='search-input w-full bg-transparent p-2 pe-0 ps-10 font-sans text-sm font-light focus:outline-hidden'
         />
 
         {searchTerm && (
@@ -378,7 +514,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
 
         <div
           className={clsx(
-            'absolute end-2 flex h-8 w-8 items-center rounded-r-lg',
+            'absolute end-2 flex h-8 w-8 items-center rounded-e-lg',
             viewSettings?.isEink ? 'bg-transparent' : 'bg-base-300',
           )}
         >
@@ -390,7 +526,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
             )}
             menuClassName={clsx('no-triangle mt-1', window.innerWidth < 640 ? '' : 'relative!')}
             buttonClassName={clsx(
-              'btn btn-ghost h-8 min-h-8 w-8 p-0 rounded-none rounded-r-lg',
+              'btn btn-ghost h-8 min-h-8 w-8 p-0 rounded-none rounded-e-lg',
               viewSettings?.isEink ? 'bg-transparent! hover:bg-transparent!' : '',
             )}
             toggleButton={<FaChevronDown size={iconSize12} className='text-base-content/50' />}
@@ -410,7 +546,7 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
         <div className='relative flex'>
           <div
             className={clsx(
-              'from-base-200 pointer-events-none absolute left-0 top-0 h-full w-3 bg-linear-to-r to-transparent',
+              'from-base-200 pointer-events-none absolute start-0 top-0 h-full w-3 bg-linear-to-r rtl:bg-linear-to-l to-transparent',
               viewSettings?.isEink ? 'hidden' : '',
             )}
             aria-hidden='true'
@@ -425,13 +561,15 @@ const SearchBar: React.FC<SearchBarProps> = ({ isVisible, bookKey, onHideSearchB
                 onClick={() => handleHistoryClick(term)}
                 className='hover:bg-base-200/20 text-base-content/70 bg-base-100 max-w-[60%] shrink-0 whitespace-nowrap rounded-full px-3 py-0.5 text-xs'
               >
-                <p className='truncate'>{term}</p>
+                <p dir='auto' className='truncate'>
+                  {term}
+                </p>
               </button>
             ))}
           </div>
           <div
             className={clsx(
-              'from-base-200 pointer-events-none absolute right-6 top-0 h-full w-6 bg-linear-to-l to-transparent',
+              'from-base-200 pointer-events-none absolute end-6 top-0 h-full w-6 bg-linear-to-l rtl:bg-linear-to-r to-transparent',
               viewSettings?.isEink ? 'hidden' : '',
             )}
             aria-hidden='true'

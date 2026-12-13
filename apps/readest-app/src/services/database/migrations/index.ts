@@ -47,6 +47,33 @@ const migrations: Record<SchemaType, MigrationEntry[]> = {
       `,
     },
   ],
+  'grimmory-sync': [
+    {
+      name: '2026110501_grimmory_sync',
+      sql: `
+        CREATE TABLE IF NOT EXISTS grimmory_books (
+          account TEXT NOT NULL,
+          book_hash TEXT NOT NULL,
+          book_id INTEGER NOT NULL,
+          book_file_id INTEGER NOT NULL,
+          book_type TEXT,
+          is_primary INTEGER NOT NULL,
+          status_pushed_at INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (account, book_hash)
+        );
+
+        CREATE TABLE IF NOT EXISTS grimmory_note_links (
+          account TEXT NOT NULL,
+          book_hash TEXT NOT NULL,
+          note_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          server_id INTEGER NOT NULL,
+          local_updated_at INTEGER NOT NULL,
+          PRIMARY KEY (account, book_hash, kind, note_id)
+        );
+      `,
+    },
+  ],
   'hardcover-sync': [
     {
       name: '2026032901_hardcover_note_mappings',
@@ -104,6 +131,31 @@ const migrations: Record<SchemaType, MigrationEntry[]> = {
   // and text search now comes from the per-book library-search schema below.
   // Future Reedy schema keeps embeddings only, with chunks defined as
   // locator ranges into search_sections.
+  xray: [
+    {
+      name: '2026112401_xray_batches',
+      sql: `
+        CREATE TABLE IF NOT EXISTS xray_batches (
+          book_hash TEXT NOT NULL,
+          position INTEGER NOT NULL,
+          end_cfi TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          PRIMARY KEY (book_hash, position)
+        );
+      `,
+    },
+    {
+      // Increased by Clear, so that synced batches from before it are left
+      // behind on every device (#8139).
+      name: '2026120601_xray_generations',
+      sql: `
+        CREATE TABLE IF NOT EXISTS xray_generations (
+          book_hash TEXT PRIMARY KEY,
+          generation INTEGER NOT NULL
+        );
+      `,
+    },
+  ],
   statistics: [
     {
       name: '2026061501_statistics_koreader_schema',
@@ -167,6 +219,23 @@ const migrations: Record<SchemaType, MigrationEntry[]> = {
           key text PRIMARY KEY, value integer NOT NULL DEFAULT 0
         );
       `,
+    },
+    {
+      name: '2026111901_statistics_reading_speed',
+      sql: `
+        CREATE TABLE IF NOT EXISTS readest_reading_speed (
+          start_time_ms integer NOT NULL,
+          book_md5 text NOT NULL,
+          unit text NOT NULL CHECK (unit IN ('characters', 'words')),
+          count integer NOT NULL CHECK (count > 0),
+          duration_ms integer NOT NULL CHECK (duration_ms > 0),
+          PRIMARY KEY (start_time_ms, book_md5, unit)
+        );
+      `,
+    },
+    {
+      name: '2026112801_statistics_reading_speed_lang',
+      sql: `ALTER TABLE readest_reading_speed ADD COLUMN lang text NOT NULL DEFAULT ''`,
     },
   ],
   // Per-book search index/cache: one search.db in each book's directory
@@ -311,6 +380,18 @@ const migrations: Record<SchemaType, MigrationEntry[]> = {
           builtin INTEGER NOT NULL DEFAULT 1,
           enabled INTEGER NOT NULL DEFAULT 1
         );
+      `,
+    },
+    {
+      // Turso 0.8 stores full-text indexes in a new format and refuses ones
+      // written by 0.6 until they are rebuilt. Recreating the index
+      // re-indexes the existing chunks.
+      name: '2026120301_reedy_fts_rebuild',
+      sql: `
+        DROP INDEX IF EXISTS idx_chunks_fts;
+
+        CREATE INDEX IF NOT EXISTS idx_chunks_fts
+        ON reedy_book_chunks USING fts (text) WITH (tokenizer = 'ngram');
       `,
     },
   ],

@@ -19,6 +19,9 @@ vi.mock('@/libs/db', () => ({
 }));
 
 const queries = vi.hoisted(() => ({
+  hasBook: vi.fn().mockResolvedValue(false),
+  booksWithFilename: vi.fn().mockResolvedValue([]),
+  moveCrosspointNotes: vi.fn(),
   linkedBookHash: vi.fn().mockResolvedValue(null),
   findLinkCandidates: vi.fn().mockResolvedValue([]),
   insertDocumentLink: vi.fn(),
@@ -42,9 +45,9 @@ const queries = vi.hoisted(() => ({
 
 vi.mock('@/libs/crosspointQueries', () => queries);
 
-import { POST as codePOST } from '@/app/api/crosspoint/device/code/route';
-import { POST as tokenPOST } from '@/app/api/crosspoint/device/token/route';
-import { POST as approvePOST } from '@/app/api/crosspoint/device/approve/route';
+import { POST as codePOST } from '@/app/api/auth/device/code/route';
+import { POST as tokenPOST } from '@/app/api/auth/device/token/route';
+import { POST as approvePOST } from '@/app/api/auth/device/approve/route';
 import { GET as booksGET } from '@/app/api/crosspoint/books/route';
 import { GET as bookGET } from '@/app/api/crosspoint/books/[hash]/route';
 import { POST as sessionsPOST } from '@/app/api/crosspoint/sessions/route';
@@ -54,6 +57,7 @@ import { PUT as progressPUT } from '@/app/api/crosspoint/syncs/progress/route';
 import { DELETE as keyDELETE } from '@/app/api/crosspoint/keys/[id]/route';
 
 const BASE = 'https://web.readest.com/api/crosspoint';
+const AUTH = 'https://web.readest.com/api/auth';
 const NOW = '2026-10-02T00:00:00.000Z';
 const USER = '11111111-2222-4333-8444-555555555555';
 const EMAIL = 'reader@example.com';
@@ -72,7 +76,7 @@ const deviceHeaders = (auth: 'bearer' | 'kosync' | 'basic' = 'bearer'): Record<s
       : { authorization: `Basic ${btoa(`${EMAIL}:${KEY}`)}` };
 
 const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
-  new Request(`${BASE}${path}`, {
+  new Request(`${path.startsWith('/device/') ? AUTH : BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: typeof body === 'string' ? body : JSON.stringify(body),
@@ -108,7 +112,7 @@ afterEach(() => {
 });
 
 describe('device sign-in', () => {
-  const start = () => codePOST(new Request(`${BASE}/device/code`, { method: 'POST' }));
+  const start = () => codePOST(new Request(`${AUTH}/device/code`, { method: 'POST' }));
 
   it('starts a sign-in with a code to approve and a secret device code to poll with', async () => {
     const res = await start();
@@ -173,6 +177,16 @@ describe('device sign-in', () => {
 
     expect((await tokenPOST(post('/device/token', {}))).status).toBe(400);
     expect((await tokenPOST(post('/device/token', 'not json'))).status).toBe(400);
+  });
+
+  it('rejects a session grant without consuming the approval or issuing a device key', async () => {
+    const response = await tokenPOST(
+      post('/device/token', { device_code: 'abc', grant: 'session' }),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'unsupported_grant_type' });
+    expect(queries.claimApprovedDeviceCode).not.toHaveBeenCalled();
+    expect(queries.insertCrosspointDevice).not.toHaveBeenCalled();
   });
 
   it('hands an approved reader its own key once, storing only the key hash', async () => {

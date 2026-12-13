@@ -1,4 +1,5 @@
-import { getPdfTextFromRange, getPdfTextLayer } from '@/utils/pdfText';
+import { getPdfCaretPosition, getPdfTextFromRange, getPdfTextLayer } from '@/utils/pdfText';
+import { findZhWord, isJiebaReady } from '@/utils/jieba';
 
 export interface Frame {
   top: number;
@@ -519,6 +520,76 @@ export const extendSelectionFromContents = (
   return false;
 };
 
+// Vim visual-mode motions (#7281): move the selection's moving end (its focus)
+// the way vim moves the cursor. Directions are logical, so RTL text follows.
+type Direction = 'forward' | 'backward';
+const VIM_MOTIONS: Record<string, [Direction, string]> = {
+  h: ['backward', 'character'],
+  l: ['forward', 'character'],
+  b: ['backward', 'word'],
+  j: ['forward', 'line'],
+  k: ['backward', 'line'],
+  $: ['forward', 'lineboundary'],
+  '(': ['backward', 'sentence'],
+  ')': ['forward', 'sentence'],
+};
+
+const isSpaceAtFocus = (sel: Selection, dir: Direction) => {
+  const node = sel.focusNode;
+  if (node?.nodeType !== Node.TEXT_NODE) return false;
+  const text = node.textContent ?? '';
+  const ch = dir === 'forward' ? text[sel.focusOffset] : text[sel.focusOffset - 1];
+  return !!ch && /\s/.test(ch);
+};
+
+const skipSpaces = (sel: Selection, dir: Direction) => {
+  while (isSpaceAtFocus(sel, dir)) {
+    const { focusNode, focusOffset } = sel;
+    sel.modify('extend', dir, 'character');
+    if (sel.focusNode === focusNode && sel.focusOffset === focusOffset) return;
+  }
+};
+
+export const applyVimMotion = (sel: Selection, key: string): boolean => {
+  if (key === 'o') {
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = sel;
+    if (!anchorNode || !focusNode) return false;
+    sel.setBaseAndExtent(focusNode, focusOffset, anchorNode, anchorOffset);
+  } else if (key === 'w') {
+    // Start of the next word. A forward word step lands on the word's end on
+    // macOS and past the next space on Windows; skipping spaces evens them out.
+    if (!isSpaceAtFocus(sel, 'forward')) sel.modify('extend', 'forward', 'word');
+    skipSpaces(sel, 'forward');
+  } else if (key === 'e') {
+    // End of the next word, without the space Windows' word step takes along.
+    skipSpaces(sel, 'forward');
+    sel.modify('extend', 'forward', 'word');
+    skipSpaces(sel, 'backward');
+  } else if (key === '}') {
+    // End of the paragraph, then the next one on a repeat. Chromium's
+    // `paragraph` step keeps the caret's x like a line step, so step over the
+    // edge and go to the boundary instead.
+    sel.modify('extend', 'forward', 'character');
+    sel.modify('extend', 'forward', 'paragraphboundary');
+  } else if (key === '0' || key === '{') {
+    // Start of the line, or of the paragraph (the one before on a repeat).
+    // Chromium won't extend a forward selection back to a boundary, so move a
+    // collapsed caret there and re-extend from the anchor.
+    const { anchorNode, anchorOffset, focusNode } = sel;
+    if (!anchorNode || !focusNode) return false;
+    sel.collapse(focusNode, sel.focusOffset);
+    if (key === '{') sel.modify('move', 'backward', 'character');
+    sel.modify('move', 'backward', key === '0' ? 'lineboundary' : 'paragraphboundary');
+    if (!sel.focusNode) return false;
+    sel.setBaseAndExtent(anchorNode, anchorOffset, sel.focusNode, sel.focusOffset);
+  } else {
+    const motion = VIM_MOTIONS[key];
+    if (!motion) return false;
+    sel.modify('extend', motion[0], motion[1]);
+  }
+  return true;
+};
+
 export const snapRangeToWords = (range: Range): void => {
   if (typeof Intl === 'undefined' || !Intl.Segmenter) return;
 
@@ -566,11 +637,36 @@ export const snapRangeToWords = (range: Range): void => {
   snapEndToWordBoundary();
 };
 
+// Android ships ICU without its Chinese dictionary, so Intl.Segmenter and the
+// WebView's own long-press split Chinese into single characters (#8018).
+export const splitsChineseByCharacter = (): boolean =>
+  typeof Intl !== 'undefined' &&
+  !!Intl.Segmenter &&
+  [...new Intl.Segmenter('zh', { granularity: 'word' }).segment('思考')].length > 1;
+
+// Widen a range on Chinese text to the word around it, where the platform
+// splits Chinese by character. Null when there is nothing to widen.
+export const widenToChineseWord = (range: Range, lang?: string): Range | null => {
+  if (!lang?.startsWith('zh') || !isJiebaReady() || !splitsChineseByCharacter()) return null;
+  const node = range.startContainer;
+  if (node !== range.endContainer || node.nodeType !== Node.TEXT_NODE) return null;
+  const text = node.textContent ?? '';
+  const { startOffset, endOffset } = range;
+  if (!/^\p{Script=Han}+$/u.test(text.slice(startOffset, endOffset))) return null;
+  const word = findZhWord(text, startOffset, endOffset);
+  if (!word || (word[0] === startOffset && word[1] === endOffset)) return null;
+  const widened = range.cloneRange();
+  widened.setStart(node, word[0]);
+  widened.setEnd(node, word[1]);
+  return widened;
+};
+
 // Expand a caret position (a text node + offset) to the word-like segment that
 // contains it — the same word a native double-click would select. Returns null
 // when the position isn't inside word-like text (whitespace, punctuation, a
-// non-text node). CJK is segmented via Intl.Segmenter, matching snapRangeToWords.
-export const getWordRangeAt = (node: Node, offset: number): Range | null => {
+// non-text node). CJK is segmented via Intl.Segmenter, matching snapRangeToWords,
+// and in a Chinese book (`lang`) widened where that splits it by character.
+export const getWordRangeAt = (node: Node, offset: number, lang?: string): Range | null => {
   if (node.nodeType !== Node.TEXT_NODE) return null;
   if (typeof Intl === 'undefined' || !Intl.Segmenter) return null;
   const text = node.textContent ?? '';
@@ -592,7 +688,8 @@ export const getWordRangeAt = (node: Node, offset: number): Range | null => {
       } catch {
         return null;
       }
-      return range.collapsed ? null : range;
+      if (range.collapsed) return null;
+      return widenToChineseWord(range, lang) ?? range;
     }
   }
   return null;
@@ -624,9 +721,14 @@ export const getCaretPointFromPoint = (
   return { node, offset };
 };
 
-export const getWordRangeFromPoint = (doc: Document, x: number, y: number): Range | null => {
+export const getWordRangeFromPoint = (
+  doc: Document,
+  x: number,
+  y: number,
+  lang?: string,
+): Range | null => {
   const point = getCaretPointFromPoint(doc, x, y);
-  return point ? getWordRangeAt(point.node, point.offset) : null;
+  return point ? getWordRangeAt(point.node, point.offset, lang) : null;
 };
 
 interface SelectedTextSlice {
@@ -947,7 +1049,11 @@ export const rangeFromAnchorToPoint = (
 ): Range | null => {
   let pointNode: Node | null = null;
   let pointOffset = 0;
-  if (doc.caretPositionFromPoint) {
+  const pdfCaret = getPdfCaretPosition(doc, x, y);
+  if (pdfCaret) {
+    pointNode = pdfCaret.node;
+    pointOffset = pdfCaret.offset;
+  } else if (doc.caretPositionFromPoint) {
     const pos = doc.caretPositionFromPoint(x, y);
     if (pos) {
       pointNode = pos.offsetNode;
@@ -1086,7 +1192,7 @@ const isBoldWeight = (weight: string) =>
 // line break at each block boundary or <br>. getTextFromRange keeps raw
 // text-node values, whose source-formatting newlines would read as paragraph
 // breaks.
-export const getRenderedRunsFromRange = (range: Range): TextRun[] => {
+export const getRenderedRunsFromRange = (range: Range, excludeSelector?: string): TextRun[] => {
   const doc = range.startContainer.ownerDocument;
   const win = doc?.defaultView;
   if (!doc || !win || getPdfTextLayer(range)) {
@@ -1143,6 +1249,8 @@ export const getRenderedRunsFromRange = (range: Range): TextRun[] => {
   };
 
   const root = range.commonAncestorContainer;
+  const rootElement = root.nodeType === Node.ELEMENT_NODE ? (root as Element) : root.parentElement;
+  if (excludeSelector && rootElement?.closest(excludeSelector)) return runs;
   if (root.nodeType === Node.TEXT_NODE) {
     addText(root as Text);
     return runs;
@@ -1152,7 +1260,11 @@ export const getRenderedRunsFromRange = (range: Range): TextRun[] => {
       if (!range.intersectsNode(node)) return NodeFilter.FILTER_REJECT;
       if (node.nodeType === Node.ELEMENT_NODE) {
         const el = node as Element;
-        if (/^(rt|rp)$/i.test(el.tagName) || styleOf(el).display === 'none') {
+        if (
+          (excludeSelector && el.matches(excludeSelector)) ||
+          /^(rt|rp)$/i.test(el.tagName) ||
+          styleOf(el).display === 'none'
+        ) {
           return NodeFilter.FILTER_REJECT;
         }
       }
@@ -1169,7 +1281,7 @@ export const getRenderedRunsFromRange = (range: Range): TextRun[] => {
   return runs;
 };
 
-export const getRenderedTextFromRange = (range: Range): string =>
-  getRenderedRunsFromRange(range)
+export const getRenderedTextFromRange = (range: Range, excludeSelector?: string): string =>
+  getRenderedRunsFromRange(range, excludeSelector)
     .map((run) => run.text)
     .join('');

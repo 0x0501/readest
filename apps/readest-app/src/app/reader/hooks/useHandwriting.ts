@@ -1,38 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { useBookDataStore } from '@/store/bookDataStore';
+import { useBookDataStore, useBookConfig, useBookData } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
-import { useBookProgress } from '@/store/readerProgressStore';
+import { useBookProgressValue } from '@/store/readerProgressStore';
 import { useEnv } from '@/context/EnvContext';
 import { saveSysSettings } from '@/helpers/settings';
 import { HandwritingEditor } from '@/services/handwriting/editor';
 import { HandwritingService, nextInkSession } from '@/services/handwriting/handwritingService';
-import { loadInkEditor, withInkNotes } from '@/services/handwriting/persistence';
+import { inkSignature, loadInkEditor, withInkNotes } from '@/services/handwriting/persistence';
 import { fixedPageKey, sectionPageKey } from '@/services/handwriting/pageKey';
 import { createInkAnchoring } from '../utils/inkAnchoring';
+import { inkHostOf, toRect, type InkLayer } from '../utils/inkSheets';
 import { boundsOf } from '@/services/handwriting/anchor';
 import type { PageRect } from '@/services/handwriting/coords';
 import type { InkStroke, InkTool } from '@/services/handwriting/model';
 import type { ReadSettings } from '@/types/settings';
 import type { FoliateView } from '@/types/view';
-import type { BookNote } from '@/types/book';
-
-/** Strokes normalized to one rect; the canvas draws each layer against its rect. */
-export interface InkLayer {
-  strokes: InkStroke[];
-  rect: PageRect;
-}
 
 const EMPTY_RECT: PageRect = { left: 0, top: 0, width: 0, height: 0 };
 const SAVE_DELAY_MS = 1000;
-
-const toRect = (r: DOMRect): PageRect => ({
-  left: r.left,
-  top: r.top,
-  width: r.width,
-  height: r.height,
-});
 
 /** The text an ink annotation marks, for its sidebar entry. */
 const describeInk = (view: FoliateView, cfi: string): string => {
@@ -45,13 +32,6 @@ const describeInk = (view: FoliateView, cfi: string): string => {
     return '';
   }
 };
-
-/** What identifies the book's ink notes, to tell outside edits from our own. */
-const inkSignature = (notes: BookNote[] | undefined) =>
-  (notes ?? [])
-    .filter((n) => n.type === 'ink')
-    .map((n) => `${n.id}:${n.updatedAt}:${n.deletedAt ?? ''}`)
-    .join();
 
 const sameRect = (a: PageRect, b: PageRect) =>
   a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
@@ -82,12 +62,13 @@ const measureFixedPage = (view: FoliateView | null): PageRect | null => {
 };
 
 export function useHandwriting(bookKey: string) {
-  const { getBookData, getConfig, setConfig, saveConfig } = useBookDataStore();
+  const getConfig = useBookDataStore((s) => s.getConfig);
+  const setConfig = useBookDataStore((s) => s.setConfig);
+  const saveConfig = useBookDataStore((s) => s.saveConfig);
   const { getView, getViewSettings } = useReaderStore();
   const { settings } = useSettingsStore();
   const { envConfig } = useEnv();
-  const progress = useBookProgress(bookKey);
-  const isFixedLayout = !!getBookData(bookKey)?.isFixedLayout;
+  const isFixedLayout = !!useBookData(bookKey)?.isFixedLayout;
   // Scrolled views show several pages at once; strokes are routed per page.
   const scrolled = !!getViewSettings(bookKey)?.scrolled;
   // Each tool keeps its own color and width; the dock shows the active one's.
@@ -125,8 +106,16 @@ export function useHandwriting(bookKey: string) {
 
   if (!editorRef.current) loadEditor();
 
-  const location = progress?.location;
-  const sectionIndex = progress?.section?.current;
+  // Ink is re-anchored to the text whenever the layout may have moved it. A
+  // page turn writes styles across the paginator many times, so with no ink in
+  // the book and the pen off (nothing to place, no stroke to anchor) that work
+  // and its re-renders are skipped.
+  const needsAnchoring = enabled || editorRef.current!.pageKeys().length > 0;
+  // The section picks the ink to show. The page within it matters only while ink
+  // is placed or drawn: with none and the pen off, a turn within a section
+  // re-renders nothing here.
+  const sectionIndex = useBookProgressValue(bookKey, (p) => p.section?.current);
+  const location = useBookProgressValue(needsAnchoring ? bookKey : null, (p) => p.location);
   // Fixed layout pins ink to the page; reflowable ink is kept per section and
   // each stroke is bound to the text or element under it.
   const pageKey =
@@ -135,6 +124,11 @@ export function useHandwriting(bookKey: string) {
       : isFixedLayout
         ? fixedPageKey(sectionIndex)
         : sectionPageKey(sectionIndex);
+
+  const needsAnchoringRef = useRef(needsAnchoring);
+  useEffect(() => {
+    needsAnchoringRef.current = needsAnchoring;
+  }, [needsAnchoring]);
 
   const visible = !!pageKey;
   const editable = visible;
@@ -159,7 +153,7 @@ export function useHandwriting(bookKey: string) {
 
   // An ink annotation deleted from the sidebar, or ink pulled by sync,
   // changes the notes without this hook; pick it up.
-  const booknotes = getConfig(bookKey)?.booknotes;
+  const booknotes = useBookConfig(bookKey)?.booknotes;
   useEffect(() => {
     if (inkSignature(booknotes) !== inkSignatureRef.current) reload();
   }, [booknotes, reload]);
@@ -196,14 +190,18 @@ export function useHandwriting(bookKey: string) {
     };
   }, [editorVersion, bookKey, envConfig, getConfig, getView, setConfig, saveConfig]);
 
+  // The rects last measured. An unchanged rect sets no state: right after a
+  // render React can't drop an equal update unseen, and each took a commit.
+  const rectsRef = useRef({ cell: EMPTY_RECT, page: EMPTY_RECT });
   const measure = useCallback(() => {
     if (!cellEl) return;
     const cell = toRect(cellEl.getBoundingClientRect());
     // A scrolled view shows many pages: input spans the whole view and each
     // stroke is routed to the page it is drawn over.
     const page = (isFixedLayout && !scrolled && measureFixedPage(getView(bookKey))) || cell;
-    setCellRect((prev) => (sameRect(prev, cell) ? prev : cell));
-    setPageRect((prev) => (sameRect(prev, page) ? prev : page));
+    const rects = rectsRef.current;
+    if (!sameRect(rects.cell, cell)) setCellRect((rects.cell = cell));
+    if (!sameRect(rects.page, page)) setPageRect((rects.page = page));
   }, [cellEl, isFixedLayout, getView, bookKey, scrolled, sectionIndex]);
 
   // Re-measure on layout changes: window/cell resize, a page turn, scrolling,
@@ -217,17 +215,21 @@ export function useHandwriting(bookKey: string) {
       frameRequest = requestAnimationFrame(() => {
         frameRequest = 0;
         measure();
-        setLayoutTick((n) => n + 1);
+        if (needsAnchoringRef.current) setLayoutTick((n) => n + 1);
       });
     };
     measure();
     update();
     const ro = new ResizeObserver(update);
     ro.observe(cellEl);
-    const renderer = getView(bookKey)?.renderer;
-    for (const frame of isFixedLayout ? pageFrames(getView(bookKey)) : []) ro.observe(frame);
+    const view = getView(bookKey);
+    const renderer = view?.renderer;
+    for (const frame of isFixedLayout ? pageFrames(view) : []) ro.observe(frame);
     renderer?.addEventListener('scroll', update);
     const mo = new MutationObserver(update);
+    // A push page turn slides the whole view in and writes its resting
+    // transform there when it lands; a page measured mid-slide is off screen.
+    if (view) mo.observe(view, { attributes: true, attributeFilter: ['style'] });
     if (renderer?.shadowRoot) {
       mo.observe(renderer.shadowRoot, {
         attributes: true,
@@ -244,31 +246,74 @@ export function useHandwriting(bookKey: string) {
   }, [cellEl, measure, isFixedLayout, getView, bookKey, location, sectionIndex]);
 
   /**
-   * In scrolled mode every loaded page or section on screen shows its ink,
-   * placed from its own frame or text.
+   * Every loaded page or section shows its ink, placed from its own frame or
+   * text, with the element it is painted in so the two move as one.
    */
-  const scrolledLayers = (): InkLayer[] => {
+  const placedRef = useRef(new Map<Element, { key: unknown[]; strokes: InkStroke[] }>());
+  const committedLayers = (): InkLayer[] => {
     const view = getView(bookKey);
     const editor = editorRef.current;
     if (!view || !editor || !cellRect.width) return [];
-    return view.renderer.getContents().flatMap(({ doc, index }): InkLayer[] => {
-      if (index === undefined) return [];
+    if (isFixedLayout && !scrolled) {
+      // A spread keeps its ink under one key, across both of its pages.
+      const strokes = editor.strokes(pageKey);
+      const rect = strokes.length ? measureFixedPage(view) : null;
+      if (!rect) return [];
+      return [{ strokes: [...strokes], rect, hosts: pageFrames(view).flatMap(inkHostOf) }];
+    }
+    const contents = view.renderer.getContents();
+    const frames = new Set<Element>();
+    const layers = contents.flatMap(({ doc, index }, i): InkLayer[] => {
+      const frame = doc?.defaultView?.frameElement;
+      if (index === undefined || !frame) return [];
+      const strokes = editor.strokes(isFixedLayout ? fixedPageKey(index) : sectionPageKey(index));
+      if (!strokes.length) return [];
+      frames.add(frame);
+      const hosts = inkHostOf(frame);
       if (isFixedLayout) {
-        const frame = doc?.defaultView?.frameElement;
-        const strokes = editor.strokes(fixedPageKey(index));
-        if (!frame || !strokes.length) return [];
-        return [{ strokes: [...strokes], rect: toRect(frame.getBoundingClientRect()) }];
+        return [{ strokes: [...strokes], rect: toRect(frame.getBoundingClientRect()), hosts }];
       }
-      const strokes = editor.strokes(sectionPageKey(index));
-      const anchoring = strokes.length ? createInkAnchoring(view, index, cellRect) : null;
-      if (!anchoring) return [];
-      const placed = strokes.flatMap((stroke) =>
-        stroke.anchor
-          ? (anchoring.place(stroke) ?? []).map((points) => ({ ...stroke, points }))
-          : [],
-      );
-      return [{ strokes: placed, rect: cellRect }];
+      // A huge section is rendered as chunks, each a document of its own with
+      // the text of a part of it: its ink lands in the one holding its text.
+      // Ink with no text goes in the one being read, listed first.
+      const first = contents.findIndex((c) => c.index === index) === i;
+      const placed = placeIn(view, index, doc, frame, strokes, first);
+      return [{ strokes: placed, rect: cellRect, hosts }];
     });
+    for (const frame of placedRef.current.keys()) {
+      if (!frames.has(frame)) placedRef.current.delete(frame);
+    }
+    return layers;
+  };
+
+  /**
+   * A section's ink where its text is now. Resolving every stroke takes a
+   * while, and a render for the stroke being drawn moves none of them: the
+   * placement is kept until the ink or the layout changes.
+   */
+  const placeIn = (
+    view: FoliateView,
+    index: number,
+    doc: Document,
+    frame: Element,
+    strokes: readonly InkStroke[],
+    unanchored: boolean,
+  ): InkStroke[] => {
+    const { left, top, width, height } = frame.getBoundingClientRect();
+    const key = [strokes, cellRect, location, layoutTick, scrolled, left, top, width, height];
+    const kept = placedRef.current.get(frame);
+    if (kept?.key.every((value, i) => value === key[i])) return kept.strokes;
+    const anchoring = createInkAnchoring(view, index, cellRect, doc);
+    if (!anchoring) return [];
+    // Ink with no text to pin it to stays where it was drawn on the page; a
+    // scrolled view has no such place.
+    const fallback = unanchored && !scrolled;
+    const placed = strokes.flatMap((stroke) => {
+      const at = stroke.anchor ? anchoring.place(stroke) : fallback ? [stroke.points] : null;
+      return (at ?? []).map((points) => ({ ...stroke, points }));
+    });
+    placedRef.current.set(frame, { key, strokes: placed });
+    return placed;
   };
 
   useEffect(() => {
@@ -290,12 +335,21 @@ export function useHandwriting(bookKey: string) {
   // Re-resolve text anchors whenever the layout may have moved them: a page
   // turn, a relayout (font, margins, spacing) or a resize.
   useEffect(() => {
-    if (isFixedLayout || sectionIndex === undefined) return;
+    if (isFixedLayout || sectionIndex === undefined || !needsAnchoring) return;
     const view = getView(bookKey);
     serviceRef.current?.setAnchoring(
       view && pageRect.width ? createInkAnchoring(view, sectionIndex, pageRect) : null,
     );
-  }, [isFixedLayout, sectionIndex, location, pageRect, layoutTick, getView, bookKey]);
+  }, [
+    isFixedLayout,
+    sectionIndex,
+    location,
+    pageRect,
+    layoutTick,
+    needsAnchoring,
+    getView,
+    bookKey,
+  ]);
 
   // Pen choice is a device-wide setting, so a change here retargets the live
   // session without disturbing the ink already committed.
@@ -324,6 +378,20 @@ export function useHandwriting(bookKey: string) {
     },
     [getView, bookKey, scrolled],
   );
+
+  useEffect(() => {
+    serviceRef.current?.onGesture((gesture) => {
+      if (gesture.action !== 'swipe') return;
+      const { dx, dy } = gesture;
+      const view = getView(bookKey);
+      if (scrolled && view?.renderer.scrollProp !== 'scrollLeft') {
+        if (Math.abs(dy) > Math.abs(dx)) void (dy > 0 ? view?.prev() : view?.next());
+      } else if (Math.abs(dx) > Math.abs(dy)) {
+        if (dx > 0) view?.goLeft();
+        else view?.goRight();
+      }
+    });
+  }, [scrolled, getView, bookKey]);
 
   // Scrolled views show several sections or pages at once: send each stroke
   // to the one it is drawn over, pinned to that section's text or page.
@@ -402,9 +470,10 @@ export function useHandwriting(bookKey: string) {
     [saveReadSettings],
   );
 
-  const layers: InkLayer[] = scrolled
-    ? [...scrolledLayers(), { strokes: serviceRef.current?.liveStrokes() ?? [], rect: pageRect }]
-    : [{ strokes: serviceRef.current?.strokesForRender() ?? [], rect: pageRect }];
+  const layers: InkLayer[] = [
+    ...committedLayers(),
+    { strokes: serviceRef.current?.liveStrokes() ?? [], rect: pageRect },
+  ];
 
   return {
     layers,

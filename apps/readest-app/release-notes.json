@@ -1,5 +1,35 @@
 {
   "releases": {
+    "0.12.26": {
+      "date": "2026-11-27",
+      "notes": [
+        "X-Ray: You can now build a spoiler-free X-Ray of the book you're reading, with its characters, places and terms up to your current page, and look names up in the dictionary popup",
+        "Reading: You can now read a PDF side by side with another book and drag the divider to resize them, share a passage as a QR code",
+        "Reading: Page turns are faster, Auto Scroll wipes in each new page with finer speed steps, two-page mode keeps spreads together",
+        "Library: You can now sort by several fields in priority order, drag books into your own order, search by field such as author or series",
+        "Statistics: Added a monthly reading calendar and your reading speed, and you can now merge or delete a book's statistics on all your devices",
+        "Text-to-Speech: You can now favorite voices and filter or search them by engine, and Read Aloud keeps playing more reliably in the background and with CarPlay",
+        "Dictionary: You can now dock the dictionary in the Notebook, and send richer Anki cards with the dictionary entry, audio and a deck per language",
+        "Sync: Custom fonts now sync through WebDAV, S3, Google Drive, OneDrive and iCloud, and you can see your devices and sign them out; the Free plan now syncs up to 3 devices",
+        "Account: You can now sign in by scanning a QR code, and give or receive a year of Readest Plus or Pro as a gift card",
+        "More: Android pens can turn pages with gestures, Copy can add a citation, and Apple devices can translate on device with Apple Intelligence"
+      ]
+    },
+    "0.12.20": {
+      "date": "2026-11-06",
+      "notes": [
+        "Vocabulary: You can now build a vocabulary list, mark words as Learning or Mastered for Word Lens hints, and sync with Anki",
+        "Statistics: Added a reading statistics dashboard so you can see your reading habits at a glance",
+        "Reading: Added Page Flip and paper curl page turns, a page preview while dragging the progress slider, a straight-line reading ruler, and keyboard-only text selection",
+        "Styling: You can now ignore publisher fonts, make white image backgrounds transparent, and adjust dialogue highlighting",
+        "Text-to-Speech: You can now preview voices, pick a default voice per language, and sync downloaded read-aloud audio across devices",
+        "Library: You can now import pasted text and Word or RTF files, share collections as bundles, search for covers in the app",
+        "Sync: Added Grimmory, Obsidian, and CrossPoint 2.0 highlight sync, a new view of where your reading data goes, and a switch for servers with self-signed certificates",
+        "Dictionary: You can now resize the dictionary popup, customize AI context lookups, edit word hints, and choose your lookup app on Android",
+        "PDF: Text is now sharper, especially on iOS and Android, with smoother pinch zoom, panning, and gapless horizontal scrolling",
+        "More: The KOReader plugin can sign in with a QR code, iPhone Duo gets book mode on its inner display, and stylus annotation and sync are more reliable"
+      ]
+    },
     "0.12.16": {
       "date": "2026-10-14",
       "notes": [

@@ -30,8 +30,17 @@ handwritten notes, import-time page counts, and server-only file writes. Both
 025 files have their own journal entry. `local_009_repoint_crosspoint_documents`
 re-points the new document mapping's user key to Better Auth after these run.
 
-`src/libs/db/schema.ts` is generated from the database, not written. It exists for
-types and query building only.
+Upstream 030–033 add read-aloud packs, original filenames, vocabulary and
+CrossPoint clipping anchors. `local_010_repoint_vocabulary` connects vocabulary
+to Better Auth. Migration 036 preserves extra page statistics on updates.
+The journal omits 034 (gift cards), 035 (GoTrue sessions), 037 (hosted AI
+credits) and 038 (payments). Their SQL stays in the upstream directory.
+
+`pnpm db:pull` generates `src/libs/db/schema.ts` for types and queries. During
+introspection, drizzle-kit can assign the operator classes of a composite index
+to the wrong columns. The script omits the default `text_ops`, `uuid_ops` and
+`timestamptz_ops` annotations so PostgreSQL selects them by column type. The
+migration SQL defines the actual indexes.
 
 ## Running migrations
 

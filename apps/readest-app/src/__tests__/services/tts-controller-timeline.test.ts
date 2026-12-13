@@ -211,6 +211,58 @@ describe('TTSController section timeline', () => {
     expect(controller.getPlaybackInfo()).toBeNull();
   });
 
+  test('auto-advance starts from the live recording range after a stall', async () => {
+    const tts = controller.view.tts!;
+    const missed = '<speak><mark name="0"/>Missed paragraph.</speak>';
+    const audible = '<speak><mark name="2"/>Audible paragraph.</speak>';
+    vi.mocked(tts.next).mockReturnValueOnce(missed);
+    vi.mocked(tts.from).mockReturnValueOnce(audible);
+    const liveRange = sentenceRanges[2]!;
+    controller.ttsClient.getPlaybackCatchUp = vi.fn().mockResolvedValue(liveRange);
+    controller.state = 'playing';
+
+    await controller.forward(false, true);
+
+    await vi.waitFor(() =>
+      expect(controller.ttsClient.speak).toHaveBeenCalledWith(audible, expect.any(AbortSignal)),
+    );
+    expect(tts.from).toHaveBeenCalledWith(liveRange);
+    expect(controller.ttsClient.getPlaybackCatchUp).toHaveBeenCalledWith(
+      missed,
+      expect.any(AbortSignal),
+    );
+    expect(controller.ttsClient.speak).not.toHaveBeenCalledWith(missed, expect.any(AbortSignal));
+  });
+
+  test('pausing during recording catch-up waits for an explicit resume', async () => {
+    const tts = controller.view.tts!;
+    const missed = '<speak><mark name="0"/>Missed paragraph.</speak>';
+    const audible = '<speak><mark name="2"/>Audible paragraph.</speak>';
+    vi.mocked(tts.next).mockReturnValueOnce(missed);
+    vi.mocked(tts.from).mockReturnValueOnce(audible);
+    let finishCatchUp!: (range: Range) => void;
+    controller.ttsClient.getPlaybackCatchUp = vi.fn(
+      () =>
+        new Promise<Range>((resolve) => {
+          finishCatchUp = resolve;
+        }),
+    );
+    controller.state = 'playing';
+    await controller.forward(false, true);
+    await vi.waitFor(() => expect(controller.ttsClient.getPlaybackCatchUp).toHaveBeenCalled());
+
+    await controller.pause();
+    finishCatchUp(sentenceRanges[2]!);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(controller.state).toBe('paused');
+    expect(controller.ttsClient.speak).not.toHaveBeenCalled();
+
+    await controller.resume();
+    await vi.waitFor(() =>
+      expect(controller.ttsClient.speak).toHaveBeenCalledWith(audible, expect.any(AbortSignal)),
+    );
+  });
+
   test('getPlaybackInfo is null for clients without a media clock', async () => {
     await controller.setVoice('', 'en'); // empty voice id: falls through to web client
     controller.ttsClient = controller.ttsWebClient;
@@ -330,7 +382,9 @@ describe('TTSController lyrics', () => {
     expect(tts.from).not.toHaveBeenCalled();
   });
 
-  test('isBuffering covers the wait between handing over an utterance and hearing it', async () => {
+  test('isBuffering covers a wait of over a second between handing over an utterance and hearing it', async () => {
+    let now = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     await controller.ensureTimeline();
     expect(controller.isBuffering()).toBe(false);
 
@@ -350,11 +404,19 @@ describe('TTSController lyrics', () => {
       yield { code: 'boundary', message: 'first chunk', mark: '0' };
     });
 
+    const speak = controller.ttsClient.speak as ReturnType<typeof vi.fn>;
     await controller.seekToLyric(1);
-    await vi.waitFor(() => expect(controller.isBuffering()).toBe(true));
+    await vi.waitFor(() => expect(speak.mock.calls.some((call) => !call[2])).toBe(true));
+    // A system voice takes up to ~0.6 s to start any utterance: that is not
+    // buffering, and flashed the ring at paragraph starts (#8037).
+    now = 999;
+    expect(controller.isBuffering()).toBe(false);
+    now = 1000;
+    expect(controller.isBuffering()).toBe(true);
 
     release!();
     await vi.waitFor(() => expect(controller.isBuffering()).toBe(false));
+    clock.mockRestore();
   });
 
   test('isBuffering stays false while the session is not playing', async () => {
@@ -362,6 +424,36 @@ describe('TTSController lyrics', () => {
     controller.state = 'playing';
     await controller.pause();
     expect(controller.isBuffering()).toBe(false);
+  });
+
+  test('a line paused while it loads waits for Play', async () => {
+    await controller.ensureTimeline();
+    let finishLoading!: () => void;
+    const loading = new Promise<void>((resolve) => {
+      finishLoading = resolve;
+    });
+    const speak = controller.ttsClient.speak as ReturnType<typeof vi.fn>;
+    speak.mockImplementation(async function* (
+      _ssml: string,
+      _signal: AbortSignal,
+      preload?: boolean,
+    ) {
+      if (preload) return await loading;
+      yield { code: 'end', message: 'done' };
+    });
+    const spoken = () => speak.mock.calls.filter((call) => !call[2]).length;
+
+    await controller.seekToLyric(1);
+    await vi.waitFor(() => expect(speak).toHaveBeenCalled());
+    // The client has nothing playing to pause yet.
+    await controller.pause();
+    finishLoading();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(spoken()).toBe(0);
+    expect(controller.state).toBe('paused');
+
+    await controller.resume();
+    await vi.waitFor(() => expect(spoken()).toBe(1));
   });
 
   test('getLyricPage resolves the line to the page number the footer shows', async () => {

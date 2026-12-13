@@ -8,7 +8,7 @@ try:
 except NameError:
     pass
 
-PLUGIN_VERSION = (0, 12, 16)
+PLUGIN_VERSION = (0, 12, 26)
 
 
 class ReadestPlugin(InterfaceActionBase):

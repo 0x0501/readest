@@ -1,5 +1,5 @@
 import type { ViewSettings } from '@/types/book';
-import { footerInfoVisible } from './footerBand';
+import { footerAtBottom } from './footerBand';
 
 // Card height of the TTS mini player (h-14). See getTTSMiniPlayerClearance for
 // when the reader text reserves a band of this height.
@@ -18,22 +18,26 @@ const BASE_OFFSET = 16;
  *   - the bottom bar while it is shown (hoveredBookKey === bookKey), or the
  *     expanded action panel above it (panelTopOffset: measured distance from
  *     the bottom edge to the open panel's top, safe-area margin excluded)
+ *   - the Paragraph Mode bar while it shows (paragraphBarOffset: measured
+ *     distance from the bottom edge to the bar's top, safe-area margin
+ *     excluded)
  *   - the footer info band / floating pills once the bar is dismissed
  *   - otherwise a 16px resting offset above the bottom edge
  */
 export const getTTSMiniPlayerBottomOffset = (
   viewSettings: ViewSettings,
-  { barVisible = false, usesMobileBar = false, panelTopOffset = 0 } = {},
+  { barVisible = false, usesMobileBar = false, panelTopOffset = 0, paragraphBarOffset = 0 } = {},
 ): number => {
+  if (paragraphBarOffset > 0) {
+    return Math.max(BASE_OFFSET, paragraphBarOffset + PANEL_GAP);
+  }
   if (barVisible) {
     const aboveBar = usesMobileBar ? ABOVE_MOBILE_BAR : ABOVE_DESKTOP_BAR;
     return Math.max(aboveBar, panelTopOffset + PANEL_GAP);
   }
-  const footerAtBottom =
-    viewSettings.showFooter &&
-    !viewSettings.vertical &&
-    (footerInfoVisible(viewSettings) || viewSettings.showStickyProgressBar);
-  return footerAtBottom ? Math.max(viewSettings.marginBottomPx, BASE_OFFSET) : BASE_OFFSET;
+  return footerAtBottom(viewSettings)
+    ? Math.max(viewSettings.marginBottomPx, BASE_OFFSET)
+    : BASE_OFFSET;
 };
 
 /**

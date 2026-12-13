@@ -11,7 +11,7 @@
 // navigation highlights without producing audio, and an exhausted list returns
 // undefined so the controller moves to the next section.
 
-import type { MediaOverlaySection, NarrationPar } from './MediaOverlaySection';
+import type { MediaOverlaySection, NarrationPar, NarrationSentence } from './MediaOverlaySection';
 
 const textFractionAt = (outer: Range, target: Range): number => {
   try {
@@ -165,6 +165,11 @@ export class MediaOverlayTTS {
     return this.#section.parByMark(this.#lastMark)?.range.cloneRange();
   }
 
+  // The sentence the last mark is part of; its clip can be a single word.
+  getLastSentence(): NarrationSentence | undefined {
+    return this.#lastMark ? this.#section.sentenceByMark(this.#lastMark) : undefined;
+  }
+
   // The one-character text location corresponding to the active recording
   // position. Exact Media Overlays retain their publisher-authored par range;
   // chapter-only pairings use a linear text/audio estimate for navigation.
@@ -201,9 +206,19 @@ export class MediaOverlayTTS {
     const rangeDoc = range.startContainer.ownerDocument ?? range.startContainer;
     if (rangeDoc !== this.doc) return this.start();
 
-    const pars = this.#section.pars;
+    // SMIL order is playback order: a footnote stored at the chapter's end
+    // can be narrated between body sentences. Search by text position without
+    // reordering the section's playback blocks or marks.
+    const pars = [...this.#section.pars].sort((a, b) =>
+      a.range.compareBoundaryPoints(Range.END_TO_END, b.range),
+    );
     // END_TO_START compares this range's START against the argument's END.
     const target =
+      pars.find(
+        (par) =>
+          par.range.compareBoundaryPoints(Range.START_TO_START, range) <= 0 &&
+          range.compareBoundaryPoints(Range.END_TO_START, par.range) < 0,
+      ) ??
       pars.find((par) => range.compareBoundaryPoints(Range.END_TO_START, par.range) < 0) ??
       pars.at(-1);
     // Unlike foliate's `from`, this leaves #lastMark pointing at the resolved

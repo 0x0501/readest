@@ -1,0 +1,141 @@
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { NextRequest, NextResponse } from 'next/server';
+import { and, eq, gt, or } from 'drizzle-orm';
+import { schema, withDb } from '@/libs/db';
+import { validateUserAndToken } from '@/libs/auth/verify';
+import { throttleSync } from '@/libs/syncThrottle';
+import { runMiddleware, corsAllMethods } from '@/utils/cors';
+import { saveVocabularyRows, vocabularyColumns } from '@/libs/vocabulary';
+import {
+  MAX_PULL_ROWS,
+  MAX_PUSH_ROWS,
+  stripNul,
+  validateRow,
+  type VocabularyRow,
+} from '@/services/vocabulary/wire';
+
+// Vocabulary builder sync (#789). One row per word in `public.vocabulary`
+// (migration 032). The pull is keyset-paged on the server-stamped
+// (updated_at, id), so a page cut inside a run of rows sharing one timestamp
+// can't skip any. The push merges each row with the stored one (state and hint
+// from the newer edit, sentences unioned) instead of overwriting it.
+
+const errorResponse = (status: number, message: string) =>
+  NextResponse.json({ error: message }, { status });
+
+export async function GET(req: NextRequest) {
+  return withDb(async (db) => {
+    const { user, token } = await validateUserAndToken(db, req.headers.get('authorization'));
+    if (!user || !token) return errorResponse(401, 'Not authenticated');
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
+
+    const params = new URL(req.url).searchParams;
+    const sinceTs = params.get('since_ts');
+    const sinceId = params.get('since_id') ?? '';
+    if (sinceTs && Number.isNaN(Date.parse(sinceTs))) return errorResponse(400, 'Invalid since_ts');
+    const requested = Math.floor(Number(params.get('limit')));
+    const limit = requested > 0 ? Math.min(requested, MAX_PULL_ROWS) : MAX_PULL_ROWS;
+
+    const words = schema.vocabulary;
+    try {
+      const rows = await db
+        .select(vocabularyColumns)
+        .from(words)
+        .where(
+          and(
+            eq(words.userId, user.id),
+            sinceTs
+              ? or(
+                  gt(words.updatedAt, sinceTs),
+                  and(eq(words.updatedAt, sinceTs), gt(words.id, sinceId)),
+                )
+              : undefined,
+          ),
+        )
+        .orderBy(words.updatedAt, words.id)
+        .limit(limit);
+      return NextResponse.json({ rows });
+    } catch (error) {
+      console.error('pull vocabulary failed', error);
+      return errorResponse(500, 'Failed to pull vocabulary');
+    }
+  });
+}
+
+export async function POST(req: NextRequest) {
+  return withDb(async (db) => {
+    const { user, token } = await validateUserAndToken(db, req.headers.get('authorization'));
+    if (!user || !token) return errorResponse(401, 'Not authenticated');
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
+
+    let rows: unknown;
+    try {
+      rows = ((await req.json()) as { rows?: unknown }).rows;
+    } catch {
+      return errorResponse(400, 'Invalid JSON body');
+    }
+    if (!Array.isArray(rows)) return errorResponse(400, '"rows" must be an array');
+    if (rows.length > MAX_PUSH_ROWS) return errorResponse(413, `at most ${MAX_PUSH_ROWS} rows`);
+    // A malformed row is skipped and reported rather than failing the batch:
+    // otherwise one bad word would block every later push from that device.
+    const incoming: VocabularyRow[] = [];
+    const rejected: string[] = [];
+    for (const r of rows) {
+      if (validateRow(r)) rejected.push(String((r as { id?: unknown })?.id ?? ''));
+      else incoming.push(stripNul(r as VocabularyRow));
+    }
+    if (!incoming.length) return NextResponse.json({ rows: [], rejected }, { status: 200 });
+
+    const saved = await saveVocabularyRows(db, user.id, incoming);
+    if (saved.error) return errorResponse(500, saved.error);
+    return NextResponse.json(
+      { rows: saved.rows, rejected: [...rejected, ...saved.rejected] },
+      { status: 200 },
+    );
+  });
+}
+
+const handler = async (req: NextApiRequest, res: NextApiResponse) => {
+  if (!req.url) {
+    return res.status(400).json({ error: 'Invalid request URL' });
+  }
+  const protocol = process.env['PROTOCOL'] || 'http';
+  const host = process.env['HOST'] || 'localhost:3000';
+  const url = new URL(req.url, `${protocol}://${host}`);
+
+  await runMiddleware(req, res, corsAllMethods);
+
+  try {
+    let response: Response;
+    if (req.method === 'GET') {
+      const nextReq = new NextRequest(url.toString(), {
+        headers: new Headers(req.headers as Record<string, string>),
+        method: 'GET',
+      });
+      response = await GET(nextReq);
+    } else if (req.method === 'POST') {
+      const nextReq = new NextRequest(url.toString(), {
+        headers: new Headers(req.headers as Record<string, string>),
+        method: 'POST',
+        body: JSON.stringify(req.body),
+      });
+      response = await POST(nextReq);
+    } else {
+      res.setHeader('Allow', ['GET', 'POST']);
+      return res.status(405).json({ error: 'Method Not Allowed' });
+    }
+
+    res.status(response.status);
+    response.headers.forEach((value, key) => {
+      res.setHeader(key, value);
+    });
+    res.send(Buffer.from(await response.arrayBuffer()));
+  } catch (error) {
+    console.error('Error processing /api/sync/vocabulary request:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+};
+
+export default handler;

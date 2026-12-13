@@ -1,17 +1,20 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
+import tinycolor from 'tinycolor2';
 
 const requestCoverThumbnailMock = vi.fn();
+const getCoverThumbnailUrlMock = vi.fn<(book: { hash: string }) => string | null>();
 
 vi.mock('@/services/environment', () => ({
   getInitializedAppService: () => ({
     supportsCoverThumbnailOptimization: true,
     requestCoverThumbnail: requestCoverThumbnailMock,
+    getCoverThumbnailUrl: getCoverThumbnailUrlMock,
   }),
   isTauriAppPlatform: () => true,
 }));
 
-import BookCover from '@/components/BookCover';
+import BookCover, { PlainPlaceholderCoversContext } from '@/components/BookCover';
 import { Book } from '@/types/book';
 import { SystemSettings } from '@/types/settings';
 import { useLibraryStore } from '@/store/libraryStore';
@@ -39,6 +42,8 @@ vi.mock('next/image', () => ({
 beforeEach(() => {
   loadOnMount = false;
   requestCoverThumbnailMock.mockClear();
+  getCoverThumbnailUrlMock.mockReset();
+  getCoverThumbnailUrlMock.mockReturnValue(null);
   useLibraryStore.setState({
     coverThumbnails: new Map(),
     library: [],
@@ -64,6 +69,82 @@ const makeBook = (overrides?: Partial<Book>): Book =>
   }) as Book;
 
 describe('BookCover', () => {
+  it.each([
+    'crop',
+    'fit',
+  ] as const)('renders a colored Classic cover without artwork (%s)', (coverFit) => {
+    const { container } = render(
+      <BookCover
+        book={makeBook({ hash: '6e16b9ea78d31201', format: 'TXT', coverImageUrl: null })}
+        coverFit={coverFit}
+      />,
+    );
+    const cover = container.querySelector<HTMLElement>('.fallback-cover')!;
+
+    expect(cover.textContent).toContain('TXT');
+    expect(cover.textContent).toContain('Test Book');
+    expect(cover.textContent).toContain('Test Author');
+    expect(cover.style.backgroundColor).toBe('rgb(161, 85, 67)');
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it('keeps the book color across edits, layout changes and remounts', () => {
+    const book = makeBook({ coverImageUrl: null });
+    const { container, rerender, unmount } = render(<BookCover book={book} />);
+    const color = container.querySelector<HTMLElement>('.fallback-cover')!.style.backgroundColor;
+    expect(color).not.toBe('');
+
+    rerender(
+      <BookCover
+        book={{ ...book, title: 'Renamed', author: 'Edited Author', updatedAt: 2 }}
+        mode='list'
+        coverFit='fit'
+      />,
+    );
+    expect(container.querySelector<HTMLElement>('.fallback-cover')!.style.backgroundColor).toBe(
+      color,
+    );
+    expect(container.querySelector('.fallback-cover')?.textContent).toContain('Renamed');
+    unmount();
+
+    const remounted = render(<BookCover book={{ ...book }} isPreview />);
+    expect(
+      remounted.container.querySelector<HTMLElement>('.fallback-cover')!.style.backgroundColor,
+    ).toBe(color);
+  });
+
+  it('provides eight readable cover colors from stable book hashes', () => {
+    const colors = new Set<string>();
+    for (let i = 0; i < 8; i++) {
+      const { container, unmount } = render(
+        <BookCover book={makeBook({ hash: `${i}`, coverImageUrl: null })} />,
+      );
+      const cover = container.querySelector<HTMLElement>('.fallback-cover')!;
+      colors.add(cover.style.backgroundColor);
+      expect(
+        tinycolor.readability(cover.style.backgroundColor, cover.style.color),
+      ).toBeGreaterThanOrEqual(4.5);
+      unmount();
+    }
+    expect(colors.size).toBe(8);
+  });
+
+  it('supports a metadata-source preview without a book hash or file format', () => {
+    const { container } = render(
+      <BookCover book={{ title: 'Metadata result', author: 'Author' } as Book} mode='list' />,
+    );
+    expect(container.querySelector('.fallback-cover')?.textContent).toContain('Metadata result');
+  });
+
+  it.each([
+    'ABS',
+    'OPDSAUDIO',
+    'BOOKORBIT',
+  ] as const)('does not label a streaming source code as a file format (%s)', (format) => {
+    const { container } = render(<BookCover book={makeBook({ format, coverImageUrl: null })} />);
+    expect(container.querySelector('.fallback-cover')?.textContent).not.toContain(format);
+  });
+
   it('passes loading="lazy" to crop-mode Image', () => {
     const { container } = render(<BookCover book={makeBook()} coverFit='crop' />);
     const img = container.querySelector('img.cover-image');
@@ -113,6 +194,9 @@ describe('BookCover', () => {
     fireEvent.error(container.querySelector('img')!);
 
     expect(container.querySelector('.fallback-cover')?.classList.contains('invisible')).toBe(false);
+    expect(container.querySelector<HTMLElement>('.fallback-cover')!.style.backgroundColor).not.toBe(
+      '',
+    );
     expect(onImageError).toHaveBeenCalledOnce();
   });
 
@@ -221,6 +305,72 @@ describe('BookCover', () => {
     expect(container.querySelector('.fallback-cover')?.classList.contains('invisible')).toBe(true);
   });
 
+  it('shows a thumbnail cached in an earlier session from the first render (#8223)', async () => {
+    getCoverThumbnailUrlMock.mockReturnValue('asset://cache/book-1-cover-v1.jpg');
+    const book = makeBook({
+      hash: 'book-1',
+      coverHash: 'cover-v1',
+      coverImageUrl: 'asset://original.png',
+    });
+
+    const { container } = render(<BookCover book={book} coverFit='crop' />);
+
+    expect(container.querySelector('img')?.getAttribute('src')).toBe(
+      'asset://cache/book-1-cover-v1.jpg',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(requestCoverThumbnailMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the original cover when no thumbnail is cached, then shows the new one', async () => {
+    const cached = 'asset://cache/book-1-cover-v1.jpg';
+    getCoverThumbnailUrlMock.mockReturnValue(cached);
+    const book = makeBook({
+      hash: 'book-1',
+      coverHash: 'cover-v1',
+      coverImageUrl: 'asset://original.png',
+    });
+    useLibraryStore.setState({
+      library: [book],
+      hashIndex: new Map([['book-1', 0]]),
+      visibleLibrary: [book],
+    });
+    const { container } = render(<BookCover book={book} coverFit='crop' />);
+
+    fireEvent.error(container.querySelector('img')!);
+
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('asset://original.png');
+    expect(container.querySelector('.fallback-cover')?.classList.contains('invisible')).toBe(true);
+    await waitFor(() => expect(requestCoverThumbnailMock).toHaveBeenCalledWith(book));
+
+    // The worker writes the thumbnail to the path that was missing.
+    act(() => {
+      useLibraryStore.getState().setBookCoverThumbnail('book-1', 'cover-v1', cached);
+    });
+
+    expect(container.querySelector('img')?.getAttribute('src')).toBe(cached);
+  });
+
+  it('reports an edited metadata cover that fails to load while a thumbnail is cached', () => {
+    getCoverThumbnailUrlMock.mockReturnValue('asset://cache/book-1-cover-v1.jpg');
+    const onImageError = vi.fn();
+    const { container } = render(
+      <BookCover
+        book={makeBook({
+          coverImageUrl: 'asset://original.png',
+          metadata: { coverImageUrl: 'blob:edited-cover' } as Book['metadata'],
+        })}
+        coverFit='crop'
+        onImageError={onImageError}
+      />,
+    );
+
+    fireEvent.error(container.querySelector('img')!);
+
+    expect(onImageError).toHaveBeenCalledOnce();
+    expect(container.querySelector('.fallback-cover')?.classList.contains('invisible')).toBe(false);
+  });
+
   it('keeps the spine when a cached cover loads before the mount effects run', () => {
     loadOnMount = true;
     const { container } = render(<BookCover book={makeBook()} coverFit='crop' showSpine />);
@@ -270,6 +420,36 @@ describe('BookCover', () => {
     expect(unobserve).toHaveBeenCalledOnce();
   });
 
+  describe('plain placeholder covers (#7549)', () => {
+    const renderPlain = (book: Book) =>
+      render(
+        <PlainPlaceholderCoversContext.Provider value={true}>
+          <BookCover book={book} coverFit='crop' />
+        </PlainPlaceholderCoversContext.Provider>,
+      );
+
+    it('renders the neutral title panel instead of a colored cover for a book without art', () => {
+      const { container } = renderPlain(makeBook({ format: 'TXT', coverImageUrl: null }));
+      const fallback = container.querySelector<HTMLElement>('.fallback-cover')!;
+
+      expect(fallback.style.backgroundColor).toBe('');
+      expect(fallback.classList.contains('bg-base-100')).toBe(true);
+      expect(fallback.classList.contains('text-neutral-content')).toBe(true);
+      expect(fallback.textContent).toContain('Test Book');
+      expect(fallback.textContent).toContain('Test Author');
+      expect(fallback.textContent).not.toContain('TXT');
+    });
+
+    it('keeps showing real cover art', () => {
+      const { container } = renderPlain(makeBook());
+
+      expect(container.querySelector('img.cover-image')).toBeTruthy();
+      expect(container.querySelector('.fallback-cover')?.classList.contains('invisible')).toBe(
+        true,
+      );
+    });
+  });
+
   describe('hide covers', () => {
     const enableHideCovers = () =>
       useSettingsStore.setState({
@@ -290,6 +470,8 @@ describe('BookCover', () => {
       expect(fallback).toBeTruthy();
       expect(fallback?.classList.contains('invisible')).toBe(false);
       expect(fallback?.textContent).toContain('Test Book');
+      expect((fallback as HTMLElement).style.backgroundColor).toBe('');
+      expect(fallback?.textContent).not.toContain('EPUB');
     });
 
     it('does not request thumbnail optimization when covers are hidden', async () => {

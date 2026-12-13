@@ -30,8 +30,11 @@ import BookCover from '@/components/BookCover';
 interface BookItemProps {
   book: Book;
   mode: LibraryViewModeType;
+  /** Fills the column width at the cover's own proportions, whatever the cover fit. */
+  masonry?: boolean;
   coverFit: LibraryCoverFitType;
   skeuomorphicCovers?: boolean;
+  coverOnly?: boolean;
   isSelectMode: boolean;
   bookSelected: boolean;
   transferProgress: number | null;
@@ -41,13 +44,17 @@ interface BookItemProps {
   showTimeRemaining: boolean;
   /** Badged on the cover inside a series group, where the breadcrumb names the series. */
   seriesIndex?: number;
+  /** Shown under the title when the shelf shows page counts. */
+  pageCount?: number;
 }
 
 const BookItem: React.FC<BookItemProps> = ({
   book,
   mode,
+  masonry = false,
   coverFit,
   skeuomorphicCovers,
+  coverOnly = false,
   isSelectMode,
   bookSelected,
   transferProgress,
@@ -56,6 +63,7 @@ const BookItem: React.FC<BookItemProps> = ({
   showBookDetailsModal,
   showTimeRemaining,
   seriesIndex,
+  pageCount,
 }) => {
   const _ = useTranslation();
   const router = useRouter();
@@ -78,14 +86,12 @@ const BookItem: React.FC<BookItemProps> = ({
   }
 
   const CELL_ASPECT_RATIO = 28 / 41;
-  const fitCoverInGrid = mode === 'grid' && coverFit === 'fit' && coverAspect !== null;
-  const shouldShrinkWidth = fitCoverInGrid && coverAspect! < CELL_ASPECT_RATIO;
-  const bookitemMainStyle = fitCoverInGrid
-    ? {
-        aspectRatio: coverAspect!,
-        ...(shouldShrinkWidth ? { width: `${(coverAspect! / CELL_ASPECT_RATIO) * 100}%` } : {}),
-      }
-    : undefined;
+  const fitCoverInGrid = mode === 'grid' && (coverFit === 'fit' || masonry) && coverAspect !== null;
+  // Grid (Fit) keeps a fixed cell whatever the cover, with the cover's box in its
+  // bottom-start corner. Rows that changed height as their covers loaded moved the
+  // shelf under the finger (#8485). A masonry tile grows with its cover instead.
+  const fitInCell = mode === 'grid' && coverFit === 'fit' && !masonry;
+  const bookitemMainStyle = fitCoverInGrid ? { aspectRatio: coverAspect! } : undefined;
 
   const seriesText = formatSeries(book.metadata?.series, book.metadata?.seriesIndex);
   // Synced rows may carry untrimmed or duplicate tags; show each tag once.
@@ -136,218 +142,241 @@ const BookItem: React.FC<BookItemProps> = ({
       )}
       onClick={(e) => e.stopPropagation()}
     >
-      <div
-        className={clsx(
-          'bookitem-main relative flex justify-center overflow-hidden rounded-sm',
-          !fitCoverInGrid && 'aspect-28/41',
-          coverFit === 'crop' && 'shadow-md',
-          mode === 'grid' && 'items-end',
-          mode === 'list' && 'min-w-20 items-center',
-        )}
-        style={bookitemMainStyle}
-      >
-        <BookCover
-          mode={mode}
-          book={book}
-          coverFit={coverFit}
-          showSpine={showSpine}
-          imageClassName={clsx('shadow-md', showSpine ? 'rounded-none' : 'rounded-sm')}
-          onAspectRatioChange={setCoverAspect}
-        />
-        {isTransferring && (
-          // E-ink cannot render a translucent wash — it dithers over the cover
-          // art — and has no shadows, so the scrim becomes a solid base-100
-          // panel with a 1px base-content border and ink-colored content.
-          <div
-            className='absolute inset-0 flex items-center justify-center bg-black/40 eink:border eink:border-base-content eink:bg-base-100'
-            role='progressbar'
-            aria-label={_('Downloading {{title}}', { title: book.title })}
-            aria-valuenow={isIndeterminate ? undefined : Math.round(transferProgress)}
-            aria-valuemin={0}
-            aria-valuemax={100}
-          >
-            {isIndeterminate ? (
-              <span className='loading loading-spinner loading-sm text-white eink:text-base-content' />
-            ) : (
-              <span className='eink:text-base-content text-sm font-semibold text-white not-eink:drop-shadow-xs'>
-                {Math.round(transferProgress)}%
+      {/* The fixed cell in Grid (Fit); no box of its own elsewhere. */}
+      <div className={fitInCell ? 'relative aspect-28/41' : 'contents'}>
+        <div
+          title={coverOnly ? book.title : undefined}
+          className={clsx(
+            'bookitem-main flex justify-center overflow-hidden rounded-sm',
+            fitInCell ? 'absolute bottom-0 start-0' : 'relative',
+            !fitCoverInGrid && 'aspect-28/41',
+            fitInCell && (fitCoverInGrid && coverAspect! < CELL_ASPECT_RATIO ? 'h-full' : 'w-full'),
+            coverFit === 'crop' && 'shadow-md',
+            mode === 'grid' && 'items-end',
+            mode === 'list' && 'w-20 shrink-0 items-center',
+          )}
+          style={bookitemMainStyle}
+        >
+          <BookCover
+            mode={mode}
+            book={book}
+            coverFit={coverFit}
+            showSpine={showSpine}
+            imageClassName={clsx('shadow-md', showSpine ? 'rounded-none' : 'rounded-sm')}
+            onAspectRatioChange={setCoverAspect}
+          />
+          {isTransferring && (
+            // E-ink cannot render a translucent wash — it dithers over the cover
+            // art — and has no shadows. A solid panel over the whole cover left
+            // it empty until the book had downloaded, so there the cover stays
+            // in view and only the progress sits on a small solid chip with a
+            // 1px base-content border. Elsewhere the chip makes no box at all.
+            <div
+              className='absolute inset-0 flex items-center justify-center bg-black/40 eink:bg-transparent'
+              role='progressbar'
+              aria-label={_('Downloading {{title}}', { title: book.title })}
+              aria-valuenow={isIndeterminate ? undefined : Math.round(transferProgress)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <span className='eink-bordered contents eink:flex eink:rounded-sm eink:px-2 eink:py-1'>
+                {isIndeterminate ? (
+                  <span className='loading loading-spinner loading-sm text-white eink:text-base-content' />
+                ) : (
+                  <span className='eink:text-base-content text-sm font-semibold text-white not-eink:drop-shadow-xs'>
+                    {Math.round(transferProgress)}%
+                  </span>
+                )}
               </span>
-            )}
-          </div>
-        )}
-        {seriesIndex !== undefined && (
-          <span className='eink-bordered bg-base-100/90 text-base-content absolute end-1 top-1 rounded-sm px-1 text-[10px] font-semibold leading-4 shadow-sm'>
-            #{seriesIndex}
-          </span>
-        )}
-        {bookSelected && (
-          <div className='absolute inset-0 bg-black opacity-30 transition-opacity duration-300'></div>
-        )}
-        {isSelectMode && (
-          <div className='absolute bottom-1 right-1'>
-            {bookSelected ? (
-              <MdCheckCircle className='fill-blue-500' />
-            ) : (
-              <MdCheckCircleOutline className='fill-gray-300 drop-shadow-xs' />
-            )}
-          </div>
-        )}
-      </div>
-      <div
-        className={clsx(
-          'flex w-full flex-col p-0',
-          mode === 'grid' && 'pt-2',
-          mode === 'list' && 'gap-1 py-0',
-        )}
-      >
-        <div className={clsx('min-w-0 flex-1', mode === 'list' && 'flex flex-col gap-1')}>
-          <h4
-            title={book.title}
-            className={clsx(
-              'overflow-hidden text-ellipsis font-semibold',
-              mode === 'grid' && 'block whitespace-nowrap text-xs',
-              mode === 'list' && 'line-clamp-1 text-base',
-            )}
-          >
-            {book.title}
-          </h4>
-          {mode === 'list' && (
-            <p className='text-neutral-content line-clamp-1 text-sm'>
-              {formatAuthors(book.author, book.primaryLanguage) || ''}
-            </p>
+            </div>
+          )}
+          {seriesIndex !== undefined && (
+            <span className='eink-bordered bg-base-100/90 text-base-content absolute end-1 top-1 rounded-sm px-1 text-[10px] font-semibold leading-4 shadow-sm'>
+              #{seriesIndex}
+            </span>
+          )}
+          {bookSelected && (
+            <div className='absolute inset-0 bg-black opacity-30 transition-opacity duration-300'></div>
+          )}
+          {isSelectMode && (
+            <div className='absolute bottom-1 end-1'>
+              {bookSelected ? (
+                <MdCheckCircle className='fill-blue-500' />
+              ) : (
+                <MdCheckCircleOutline className='fill-gray-300 drop-shadow-xs' />
+              )}
+            </div>
           )}
         </div>
-        {mode === 'list' && seriesText && (
-          <p className='text-neutral-content line-clamp-1 text-sm'>{seriesText}</p>
-        )}
-        {mode === 'list' && (
-          <h4 className='text-neutral-content line-clamp-1 text-sm'>
-            {formatDescription(book.metadata?.description)}
-          </h4>
-        )}
+      </div>
+      {!coverOnly && (
         <div
           className={clsx(
-            'flex items-center',
-            book.progress || book.readingStatus || isAbsBook ? 'justify-between' : 'justify-end',
+            'flex w-full flex-col p-0',
+            mode === 'grid' && 'pt-2',
+            mode === 'list' && 'gap-1 py-0',
           )}
-          style={{
-            height: `${iconSize15}px`,
-            minHeight: `${iconSize15}px`,
-          }}
         >
-          {isAbsBook && book.readingStatus !== 'finished' ? (
-            <div
-              className='text-neutral-content/70 flex min-w-0 justify-between text-xs'
-              role='status'
-            >
-              <span className='truncate tabular-nums'>
-                {isPodcastShow ? episodeCountLabel : absTimeLabel}
-              </span>
-            </div>
-          ) : (
-            (book.progress || book.readingStatus) && (
-              <ReadingProgress book={book} showTimeRemaining={showTimeRemaining} />
-            )
-          )}
-          {mode === 'list' && tags.length > 0 && (
-            // The tags only take the space left between the progress and the
-            // icons, and clip (fading out) when it runs out. `w-0` zeroes their
-            // min-content contribution, else a long tag list widens the whole
-            // text column and pushes the icons out of the row.
-            <div
-              aria-label={_('Tags')}
+          <div className={clsx('min-w-0 flex-1', mode === 'list' && 'flex flex-col gap-1')}>
+            {/* A title takes its own direction, so an English title in an RTL UI
+                (or an Arabic one in an LTR UI) is cut at its end, not its start.
+                match-parent keeps it aligned with the UI: Blink and WebKit take the
+                -webkit- keyword, Gecko the plain one. */}
+            <h4
+              title={book.title}
+              dir='auto'
               className={clsx(
-                'me-2 flex w-0 min-w-0 flex-1 items-center gap-1.5 overflow-hidden',
-                // Space from the progress only when it shows something.
-                '[:not(:empty)+&]:ms-1.5',
-                '[mask-image:linear-gradient(to_right,black_calc(100%-12px),transparent)]',
-                'rtl:[mask-image:linear-gradient(to_left,black_calc(100%-12px),transparent)]',
-                'eink:[mask-image:none]',
+                'overflow-hidden text-ellipsis font-semibold [text-align:-webkit-match-parent] [text-align:match-parent]',
+                mode === 'grid' && 'block whitespace-nowrap text-xs',
+                mode === 'list' && 'text-base max-sm:[overflow-wrap:anywhere] sm:line-clamp-1',
               )}
             >
-              {tags.map((tag) => (
-                <span
-                  key={tag}
-                  className='eink-bordered text-neutral-content/70 border-base-content/15 inline-flex h-3.5 shrink-0 items-center whitespace-nowrap rounded-sm border px-1 text-[10px] leading-none'
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
+              {book.title}
+            </h4>
+            {mode === 'list' && (
+              <p className='text-neutral-content line-clamp-1 text-sm'>
+                {formatAuthors(book.author, book.primaryLanguage) || ''}
+              </p>
+            )}
+          </div>
+          {mode === 'list' && seriesText && (
+            <p className='text-neutral-content line-clamp-1 text-sm'>{seriesText}</p>
           )}
-          <div className='flex shrink-0 items-center justify-center gap-x-2'>
-            {!appService?.isMobile && (
-              <button
-                aria-label={_('Show Book Details')}
-                className='show-detail-button -m-2 p-2 sm:opacity-0 sm:group-hover:opacity-100'
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => {
-                  showBookDetailsModal(book);
-                }}
-              >
-                <div className='pt-0.5 sm:pt-px'>
-                  <LiaInfoCircleSolid size={iconSize15} />
-                </div>
-              </button>
+          {mode === 'list' && (
+            <h4 className='text-neutral-content line-clamp-1 text-sm'>
+              {formatDescription(book.metadata?.description)}
+            </h4>
+          )}
+          <div
+            className={clsx(
+              'flex items-center',
+              book.progress || book.readingStatus || isAbsBook || pageCount
+                ? 'justify-between'
+                : 'justify-end',
             )}
-            {(book.hasNarration || isAbsBook) && (
+            style={{
+              height: `${iconSize15}px`,
+              minHeight: `${iconSize15}px`,
+            }}
+          >
+            {isAbsBook && book.readingStatus !== 'finished' ? (
               <div
-                className='pt-0.5 sm:pt-px'
-                title={isAbsBook ? _('Audiobook') : _('Includes narration')}
-                aria-label={isAbsBook ? _('Audiobook') : _('Includes narration')}
+                className='text-neutral-content/70 flex min-w-0 justify-between text-xs'
+                role='status'
               >
-                <LiaHeadphonesSolid size={iconSize15} />
+                <span className='truncate tabular-nums'>
+                  {isPodcastShow ? episodeCountLabel : absTimeLabel}
+                </span>
               </div>
+            ) : (
+              (book.progress || book.readingStatus || pageCount) && (
+                <ReadingProgress
+                  book={book}
+                  showTimeRemaining={showTimeRemaining}
+                  pageCount={pageCount}
+                />
+              )
             )}
-            {book.absDownloadedAt && (
+            {mode === 'list' && tags.length > 0 && (
+              // The tags only take the space left between the progress and the
+              // icons, and clip (fading out) when it runs out. `w-0` zeroes their
+              // min-content contribution, else a long tag list widens the whole
+              // text column and pushes the icons out of the row.
               <div
-                className='pt-0.5 sm:pt-px'
-                title={_('Available Offline')}
-                aria-label={_('Available Offline')}
-              >
-                <MdOutlineOfflinePin size={iconSize15} />
-              </div>
-            )}
-            {isTransferring
-              ? // Progress is rendered as a cover overlay; keep the row's action
-                // buttons hidden while a transfer is active. Same condition as
-                // the overlay, so a book can never show neither.
-                null
-              : // A feed book has no file to move either way, so it never gets a
-                // cloud badge — it would only queue a transfer that fails (#5307).
-                // Same for an ABS book: it streams from the server and never has
-                // uploadedAt/downloadedAt set, so without this check the badge
-                // would render forever and Upload would always fail.
-                !isFeedBook(book) &&
-                !isAudiobook(book) &&
-                (!book.uploadedAt || (book.uploadedAt && !book.downloadedAt)) && (
-                  <button
-                    aria-label={!book.uploadedAt ? _('Upload Book') : _('Download Book')}
-                    className='show-cloud-button -m-2 p-2'
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={() => {
-                      if (!user) {
-                        navigateToLogin(router);
-                        return;
-                      }
-                      if (!book.uploadedAt) {
-                        handleBookUpload(book);
-                      } else if (!book.downloadedAt) {
-                        handleBookDownload(book, { queued: true });
-                      }
-                    }}
-                  >
-                    {!book.uploadedAt && isReadestCloudStorageActive(settings) && (
-                      <LiaCloudUploadAltSolid size={iconSize15} />
-                    )}
-                    {book.uploadedAt && !book.downloadedAt && (
-                      <LiaCloudDownloadAltSolid size={iconSize15} />
-                    )}
-                  </button>
+                aria-label={_('Tags')}
+                className={clsx(
+                  'me-2 flex w-0 min-w-0 flex-1 items-center gap-1.5 overflow-hidden',
+                  // Space from the progress only when it shows something.
+                  '[:not(:empty)+&]:ms-1.5',
+                  '[mask-image:linear-gradient(to_right,black_calc(100%-12px),transparent)]',
+                  'rtl:[mask-image:linear-gradient(to_left,black_calc(100%-12px),transparent)]',
+                  'eink:[mask-image:none]',
                 )}
+              >
+                {tags.map((tag) => (
+                  <span
+                    key={tag}
+                    className='eink-bordered text-neutral-content/70 border-base-content/15 inline-flex h-3.5 shrink-0 items-center whitespace-nowrap rounded-sm border px-1 text-[10px] leading-none'
+                  >
+                    {tag}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className='flex shrink-0 items-center justify-center gap-x-2'>
+              {!appService?.isMobile && (
+                <button
+                  aria-label={_('Show Book Details')}
+                  className='show-detail-button -m-2 p-2 sm:opacity-0 sm:group-hover:opacity-100'
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    showBookDetailsModal(book);
+                  }}
+                >
+                  <div className='pt-0.5 sm:pt-px'>
+                    <LiaInfoCircleSolid size={iconSize15} />
+                  </div>
+                </button>
+              )}
+              {(book.hasNarration || isAbsBook) && (
+                <div
+                  className='pt-0.5 sm:pt-px'
+                  title={isAbsBook ? _('Audiobook') : _('Includes narration')}
+                  aria-label={isAbsBook ? _('Audiobook') : _('Includes narration')}
+                >
+                  <LiaHeadphonesSolid size={iconSize15} />
+                </div>
+              )}
+              {book.absDownloadedAt && (
+                <div
+                  className='pt-0.5 sm:pt-px'
+                  title={_('Available Offline')}
+                  aria-label={_('Available Offline')}
+                >
+                  <MdOutlineOfflinePin size={iconSize15} />
+                </div>
+              )}
+              {isTransferring
+                ? // Progress is rendered as a cover overlay; keep the row's action
+                  // buttons hidden while a transfer is active. Same condition as
+                  // the overlay, so a book can never show neither.
+                  null
+                : // A feed book has no file to move either way, so it never gets a
+                  // cloud badge — it would only queue a transfer that fails (#5307).
+                  // Same for an ABS book: it streams from the server and never has
+                  // uploadedAt/downloadedAt set, so without this check the badge
+                  // would render forever and Upload would always fail.
+                  !isFeedBook(book) &&
+                  !isAudiobook(book) &&
+                  (!book.uploadedAt || (book.uploadedAt && !book.downloadedAt)) && (
+                    <button
+                      aria-label={!book.uploadedAt ? _('Upload Book') : _('Download Book')}
+                      className='show-cloud-button -m-2 p-2'
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => {
+                        if (!user) {
+                          navigateToLogin(router);
+                          return;
+                        }
+                        if (!book.uploadedAt) {
+                          handleBookUpload(book);
+                        } else if (!book.downloadedAt) {
+                          handleBookDownload(book, { queued: true });
+                        }
+                      }}
+                    >
+                      {!book.uploadedAt && isReadestCloudStorageActive(settings) && (
+                        <LiaCloudUploadAltSolid size={iconSize15} />
+                      )}
+                      {book.uploadedAt && !book.downloadedAt && (
+                        <LiaCloudDownloadAltSolid size={iconSize15} />
+                      )}
+                    </button>
+                  )}
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };

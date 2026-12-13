@@ -2,6 +2,7 @@ import { getAPIBaseUrl, isWebAppPlatform } from '@/services/environment';
 import { AppService } from '@/types/system';
 import { getUserID } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
+import { getPathFilename } from '@/utils/path';
 import {
   tauriUpload,
   tauriDownload,
@@ -196,12 +197,17 @@ export const downloadFile = async ({
     }
 
     if (isWebAppPlatform()) {
-      const { headers: responseHeaders, blob } = await webDownload(
-        downloadUrl,
-        onProgress,
-        headers,
-      );
-      await appService.writeFile(dst, 'None', await blob.arrayBuffer());
+      const {
+        headers: responseHeaders,
+        blob,
+        dispose,
+      } = await webDownload(downloadUrl, onProgress, headers);
+      try {
+        // A File wrapper copies nothing: OPFS storage streams it from the download.
+        await appService.writeFile(dst, 'None', new File([blob], getPathFilename(dst)));
+      } finally {
+        await dispose();
+      }
       return responseHeaders;
     } else {
       return await tauriDownload(
@@ -316,6 +322,27 @@ export const listFiles = async (params?: ListFilesParams): Promise<ListFilesResp
     console.error('List files failed:', error);
     throw new Error('List files failed');
   }
+};
+
+// Every file a listing matches, one page of the route's largest size at a time.
+// Sorted by key, which is unique, so no row moves between pages as they load.
+export const listAllFiles = async (
+  params: Pick<ListFilesParams, 'bookHash' | 'search'>,
+): Promise<FileRecord[]> => {
+  const files = new Map<string, FileRecord>();
+  for (let page = 1, totalPages = 1; page <= totalPages; page++) {
+    const result = await listFiles({
+      ...params,
+      page,
+      pageSize: 1000,
+      sortBy: 'file_key',
+      sortOrder: 'asc',
+    });
+    // Each page also carries the rest of its books' files; keep each file once.
+    for (const file of result.files ?? []) files.set(file.file_key, file);
+    totalPages = result.totalPages ?? 0;
+  }
+  return [...files.values()];
 };
 
 interface PurgeFilesResult {

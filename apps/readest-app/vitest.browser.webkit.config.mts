@@ -1,0 +1,32 @@
+import { defineConfig } from 'vitest/config';
+import base from './vitest.browser.config.mts';
+
+// The browser config, run in WebKit (the engine of the macOS and iOS apps)
+// on the tests listed here. WebKit paginates differently from Chromium: it
+// cuts anything taller than a page where it falls, where Chromium moves it
+// whole. List a test here when it checks a rule only WebKit needs, so it fails
+// in CI when that rule regresses; in Chromium alone it passes either way.
+export default defineConfig({
+  ...base,
+  test: {
+    ...base.test,
+    include: [
+      'src/__tests__/document/paginator-image-page-fits.browser.test.ts',
+      'src/__tests__/app/user/gift-card-layout.browser.test.tsx',
+      // WebKit kept drawing a replaced filter after a theme change (#7981)
+      'src/__tests__/utils/dark-monochrome-filter.browser.test.ts',
+      // WebKit gives the space ending a vertical line no box (#8027)
+      'src/__tests__/app/reader/utils/inkAnchoring.browser.test.ts',
+      // WebKit lays a vertical spread out with its own column axis (#8265)
+      'src/__tests__/document/paginator-vertical-spread.browser.test.ts',
+      // WebKit doesn't anchor the strip to sections that grew before (#8284)
+      'src/__tests__/app/reader/wordlens-scrolled-position.browser.test.ts',
+      'src/__tests__/app/reader/translation-scrolled-position.browser.test.ts',
+      // WebKit doesn't focus a pressed button, so the field blurs to nothing (#8494)
+      'src/__tests__/app/library/library-search-history-tap.browser.test.tsx',
+      // WebKit places a highlight's underline by the text's style, not the highlight's
+      'src/__tests__/app/reader/utils/xrayNames.browser.test.ts',
+    ],
+    browser: { ...base.test?.browser, instances: [{ browser: 'webkit' }] },
+  },
+});

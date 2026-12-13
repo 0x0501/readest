@@ -1,4 +1,4 @@
-import { BookDoc } from '@/libs/document';
+import { BookDoc, TOCItem } from '@/libs/document';
 import { BookNote, BookSearchConfig, BookSearchResult } from '@/types/book';
 import { TTSGranularity } from '@/services/tts';
 import { TTS } from 'foliate-js/tts.js';
@@ -26,15 +26,27 @@ export interface Renderer extends HTMLElement {
   atStart: boolean;
   atEnd: boolean;
   containerPosition: number;
+  getPageTurnKey?: (delta?: number) => string | null;
+  /** Retained fixed-layout views: prepare, scrub and settle without snapshots. */
+  preparePageTurn?: (forward: boolean) => Promise<boolean>;
+  beginPageTurn?: (forward: boolean) => Promise<boolean>;
+  movePageTurn?: (progress: number) => void;
+  endPageTurn?: (commit: boolean, duration?: number) => Promise<boolean>;
+  cancelPageTurn?: () => void;
+  previewPage?: <T>(
+    forward: boolean,
+    capture: () => Promise<T>,
+    signal?: AbortSignal,
+  ) => Promise<{ key: string; value: T } | null>;
   // Sub-pixel remainder of the scroll position, rendered as a transform on the
   // scrollport because scroll offsets themselves quantize to whole CSS pixels.
   subpixelOffset: number;
   scrollProp: 'scrollLeft' | 'scrollTop';
   sideProp: 'width' | 'height';
   pageColors?: {
-    background: string;
-    foreground: string;
-    keepImages: boolean;
+    background?: string;
+    foreground?: string;
+    keepImages?: boolean;
   };
   columnCount?: number;
   open: (book: BookDoc) => Promise<void>;
@@ -45,11 +57,23 @@ export interface Renderer extends HTMLElement {
   nextSection?: () => Promise<void>;
   prevSection?: () => Promise<void>;
   render?: () => Promise<void>;
-  goTo: (params: { index: number; anchor?: number | RangeAnchor }) => Promise<void>;
+  goTo: (params: {
+    index: number;
+    anchor?: number | RangeAnchor;
+    focus?: boolean;
+  }) => Promise<void>;
   setStyles?: (css: string) => void;
   primaryIndex: number;
-  getContents: () => { doc: Document; index?: number; overlayer?: unknown }[];
-  scrollToAnchor?: (anchor: number | Range, reason?: string, smooth?: boolean) => void;
+  getContents: () => {
+    doc: Document;
+    index?: number;
+    overlayer?: unknown;
+    // readest/foliate-js#133: measured column count of the rendered view;
+    // absent on foliate builds older than the #133 squash (1a1cf1d).
+    contentPages?: number;
+  }[];
+  scrollToAnchor?: (anchor: number | Range | Element, reason?: string, smooth?: boolean) => void;
+  focusView?: () => void;
   addEventListener: (
     type: string,
     listener: EventListener,
@@ -69,20 +93,39 @@ export interface Renderer extends HTMLElement {
     },
   ) => void;
   hideLoupe?: () => void;
-  destroyLoupe?: () => void;
   pinchZoom?: (ratio: number) => void;
   // Fixed layout: horizontal pan as a fraction of the page's horizontal overflow.
   panX?: number | null;
-  pinchEnd?: () => void;
+  // Fixed layout: the view box the zoom applies to (BookConfig.zoomBox).
+  zoomBox?: { width: number; height: number } | null;
+  // Fixed layout: the scale factor in use, in percent. A resize can move it
+  // off the 'scale-factor' attribute (#8379).
+  scaleFactor?: number;
+  // `commit` false: no zoom change follows, so keep no position for one.
+  pinchEnd?: (commit?: boolean) => void;
   destroy: () => void;
 }
+
+// A CFI, an href, a section index, or a fraction of the book.
+type GoToTarget = string | number | { fraction: number };
+
+// The list a step walks through. Steps through one list in a row make a run.
+export type StepKind = 'search' | 'booknotes' | 'slider';
 
 export interface FoliateView extends HTMLElement {
   open: (book: BookDoc) => Promise<void>;
   close: () => void;
   init: (options: { lastLocation: string }) => void;
-  goTo: (target: string | number) => void;
+  // `focus` moves focus to the destination: only for a navigation the user
+  // asked for (a TOC entry, a bookmark, a search result), never for one that
+  // runs on its own (restoring the position, sync, read aloud).
+  // `step`: one jump in a run the reader makes in a row through one list
+  // (search results, annotations, the progress slider). A run keeps one
+  // history entry, so Back returns to where it started (see wrappedFoliateView).
+  goTo: (target: GoToTarget, options?: { focus?: boolean; step?: StepKind }) => void;
   goToFraction: (fraction: number) => void;
+  // Back and Forward go here (foliate's popstate), without a history push.
+  goToHistoryState: (state: GoToTarget) => Promise<void>;
   getSectionFractions: () => number[];
   prev: (distance?: number) => Promise<void>;
   next: (distance?: number) => Promise<void>;
@@ -92,6 +135,11 @@ export interface FoliateView extends HTMLElement {
   goLeft: () => void;
   goRight: () => void;
   getCFI: (index: number, range?: Range) => string;
+  // The TOC entry and the book's printed page (page-list) a range is in.
+  getProgressOf: (
+    index: number,
+    range: Range,
+  ) => { tocItem?: TOCItem | null; pageItem?: TOCItem | null };
   getCFIProgress: (cfi: string) => Promise<{
     fraction: number;
     section: { current: number; total: number };
@@ -99,7 +147,7 @@ export interface FoliateView extends HTMLElement {
     time: { section: number; total: number };
   } | null>;
   resolveCFI: (cfi: string) => { index: number; anchor: RangeAnchor };
-  resolveNavigation: (cfiOrHrefOrIndex: string | number) => { index: number; anchor?: RangeAnchor };
+  resolveNavigation: (cfiOrHrefOrIndex: GoToTarget) => { index: number; anchor?: RangeAnchor };
   addAnnotation: (
     note: BookNote & { value?: string },
     remove?: boolean,
@@ -108,6 +156,8 @@ export interface FoliateView extends HTMLElement {
   clearSearch: () => void;
   select: (target: string | number | { fraction: number }) => void;
   deselect: () => void;
+  // Whether the mouse is over a highlight; `hover-annotation` tells when it changes.
+  annotationHovered: boolean;
   initTTS: (
     granularity?: TTSGranularity,
     nodeFilter?: (node: Node) => number,
@@ -117,7 +167,7 @@ export interface FoliateView extends HTMLElement {
   tts: ViewTTS | null;
   // The most recent relocate location, set synchronously by foliate on every
   // relocate — fresher than the rAF-debounced readerStore progress.
-  lastLocation?: { cfi?: string; range?: Range | null };
+  lastLocation?: { cfi?: string; range?: Range | null; tocItem?: TOCItem | null };
   isFixedLayout: boolean;
   language: {
     locale?: LocaleWithTextInfo;
@@ -125,12 +175,13 @@ export interface FoliateView extends HTMLElement {
     canonical?: string;
     direction?: string;
   };
-  history: {
+  history: EventTarget & {
     canGoBack: boolean;
     canGoForward: boolean;
     back: () => void;
     forward: () => void;
     clear: () => void;
+    replaceState: (state: GoToTarget) => void;
   };
   renderer: Renderer;
 }
@@ -147,17 +198,94 @@ export const wrappedFoliateView = (originalView: FoliateView): FoliateView => {
   };
 
   const originalGoTo = originalView.goTo.bind(originalView);
+  // A run of steps (search hits, annotations, slider moves) moves the entry its
+  // first step pushed instead of pushing one per step, so Back returns to where
+  // reading was, not to the previous step. The run goes on only while the
+  // reader stays where its last step landed and walks the same list: a page
+  // turn, any other navigation or a step through another list starts a new
+  // one. A step made while the last one still loads (a slider drag that pauses
+  // twice) goes on with that run too.
+  let runCfi: string | undefined;
+  let runFrom: string | undefined;
+  let runKind: StepKind | undefined;
+  let loadingStep: Promise<unknown> | undefined;
+  const stepTo = async (target: GoToTarget, focus?: boolean, previous?: Promise<unknown>) => {
+    try {
+      const resolved = await originalView.resolveNavigation(target);
+      await originalView.renderer.goTo(focus ? { ...resolved, focus } : resolved);
+      // The step this one cut short pushes the run's entry when it ends.
+      await previous?.catch(() => {});
+      originalView.history.replaceState(target);
+      return resolved;
+    } catch (e) {
+      console.error(`Could not go to ${target}`, e);
+      return undefined;
+    }
+  };
+  // navigate-start and navigate-end drive the viewer's loading indicator. A
+  // jump made while another loads cuts it short, and the earlier one can end
+  // first, so only the last one started ends the indicator.
+  let lastNavigation = 0;
+  const startNavigation = () => {
+    originalView.dispatchEvent(new CustomEvent('navigate-start'));
+    return ++lastNavigation;
+  };
+  const endNavigation = (id: number) => {
+    if (id === lastNavigation) originalView.dispatchEvent(new CustomEvent('navigate-end'));
+  };
   // The FoliateView interface declares goTo as (href: string) => void, but
   // Foliate's runtime implementation returns a Promise. Returning a Promise
   // here is compatible with the void return type in TypeScript and lets callers
   // that know about the promise (e.g. tests, async handlers) await completion.
-  originalView.goTo = (target: string | number): Promise<void> => {
+  originalView.goTo = (
+    target: GoToTarget,
+    options?: { focus?: boolean; step?: StepKind },
+  ): Promise<unknown> => {
     // Cross-section jumps can take seconds (the target section's images block
     // its iframe load); surface start/end so the viewer can show a spinner.
-    originalView.dispatchEvent(new CustomEvent('navigate-start'));
-    return Promise.resolve(originalGoTo(target)).finally(() => {
-      originalView.dispatchEvent(new CustomEvent('navigate-end'));
-    });
+    const navigationId = startNavigation();
+    const from = originalView.lastLocation;
+    const sameRun = !!options?.step && options.step === runKind;
+    const previous = sameRun ? loadingStep : undefined;
+    const continues = sameRun && (!!previous || (!!from?.cfi && from.cfi === runCfi));
+    if (options?.step && !continues) {
+      runFrom = from?.tocItem?.label;
+      runKind = options.step;
+    }
+    const navigation = Promise.resolve(
+      continues ? stepTo(target, options.focus, previous) : originalGoTo(target, options),
+    )
+      .then((resolved) => {
+        const to = originalView.lastLocation;
+        const asked = options?.focus || options?.step;
+        if (asked && from?.cfi && to?.cfi && from.cfi !== to.cfi) {
+          runCfi = options.step ? to.cfi : undefined;
+          originalView.dispatchEvent(
+            new CustomEvent('reader-jump', {
+              detail: {
+                from: options.step ? runFrom : from.tocItem?.label,
+                to: to.tocItem?.label,
+              },
+            }),
+          );
+        }
+        return resolved;
+      })
+      .finally(() => {
+        if (loadingStep === navigation) loadingStep = undefined;
+        endNavigation(navigationId);
+      });
+    loadingStep = options?.step ? navigation : undefined;
+    return navigation;
+  };
+
+  // Back and Forward can load another section as slowly as any other jump.
+  const originalGoToHistoryState = originalView.goToHistoryState;
+  originalView.goToHistoryState = (state: GoToTarget) => {
+    const navigationId = startNavigation();
+    return originalGoToHistoryState
+      .call(originalView, state)
+      .finally(() => endNavigation(navigationId));
   };
 
   return originalView;

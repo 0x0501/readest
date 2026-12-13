@@ -21,8 +21,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
+import com.readest.native_bridge.HyperOsPenEngine
 import com.readest.native_bridge.KeyDownInterceptor
 import com.readest.native_bridge.NativeBridgePlugin
+import com.readest.native_bridge.PenEngine
 import com.readest.native_bridge.SelectionMenuSuppressor
 
 internal fun shouldCaptureNativeLearnKey(keyCode: Int): Boolean = when (keyCode) {
@@ -36,12 +38,38 @@ internal fun shouldCaptureNativeLearnKey(keyCode: Int): Boolean = when (keyCode)
     else -> false
 }
 
+private fun isVolumeKey(keyCode: Int): Boolean =
+    keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+
+// A volume key whose DOWN is intercepted must have its UP intercepted too.
+// BOOX firmware changes the volume on the key's UP, so a page turn intercepted
+// on DOWN alone still changed the volume when the button was released.
+internal class ConsumedKeyTracker {
+    private val consumed = mutableSetOf<Int>()
+
+    fun onDownConsumed(keyCode: Int) {
+        consumed.add(keyCode)
+    }
+
+    // A DOWN that goes to the system clears any stale entry (an UP that never
+    // arrived, e.g. after a focus change), so its own UP is not swallowed.
+    fun onDownPassedThrough(keyCode: Int) {
+        consumed.remove(keyCode)
+    }
+
+    fun shouldConsumeUp(keyCode: Int): Boolean = consumed.remove(keyCode)
+}
+
 class MainActivity : TauriActivity(), KeyDownInterceptor {
     private var wv: WebView? = null
+    private val consumedVolumeKeys = ConsumedKeyTracker()
+    private val barrelEraser = StylusBarrelEraser()
     private var interceptVolumeKeysEnabled = false
     private var interceptBackKeyEnabled = false
     private var interceptPageTurnerKeysEnabled = false
     private var keyLearnModeEnabled = false
+    // System pen engines (#7875); another vendor's engine is added to this list.
+    private val penEngines: List<PenEngine> by lazy { listOf(HyperOsPenEngine(this)) }
     // touchmove fires continuously; throttle its dispatch to ~10/s since each one
     // is an evaluateJavascript round-trip into the WebView.
     private val touchMoveThrottleMs = 100L
@@ -55,8 +83,16 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
 
     override fun onWebViewCreate(webView: WebView) {
         wv = webView
+        // requestFocus() out of touch mode (after a hardware page-turn key)
+        // otherwise focuses the page's first focusable node, the a11y skip link
+        // at the section start, and scrolls the reader there on every wake (#6967).
+        webView.settings.setNeedInitialFocus(false)
         ensureInitialPaint()
         focusWebView()
+        // #8220: a selection-handle drag never reaches dispatchTouchEvent.
+        SelectionMenuSuppressor.onHandleDrag = { dragging ->
+            webView.evaluateJavascript("window.onNativeSelectionHandleDrag?.($dragging)", null)
+        }
     }
 
     // After a cold launch (e.g. a widget tap) nothing holds focus, so the first
@@ -188,18 +224,36 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
             )
         }
 
-        return super.dispatchTouchEvent(event)
+        val converted = barrelEraser.convert(event) ?: return super.dispatchTouchEvent(event)
+        return try {
+            super.dispatchTouchEvent(converted)
+        } finally {
+            converted.recycle()
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP && consumedVolumeKeys.shouldConsumeUp(event.keyCode)) {
+            return true
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
             val keyCode = event.keyCode
+
+            // Pen gestures are always forwarded, like Apple Pencil on iOS: JS
+            // binds them and turns pages without any interception. A held
+            // gesture auto-repeats, so forward only its first DOWN.
+            val penKeyName = penEngines.firstNotNullOfOrNull { it.gestureKeyName(keyCode, event.source) }
+            if (penKeyName != null) {
+                if (event.repeatCount == 0) forwardKeyToWebView(penKeyName, keyCode)
+                return true
+            }
 
             // Only keys forwarded natively at runtime are learned natively.
             // Keyboard, D-pad, and remote keys continue to WebView so their
             // DOM identity and complete modifier chord are preserved.
             if (keyLearnModeEnabled && shouldCaptureNativeLearnKey(keyCode)) {
                 forwardKeyToWebView(keyNameFor(keyCode), keyCode)
+                if (isVolumeKey(keyCode)) consumedVolumeKeys.onDownConsumed(keyCode)
                 return true
             }
 
@@ -220,9 +274,11 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
 
                 if (shouldIntercept) {
                     forwardKeyToWebView(keyName, keyCode)
+                    if (isVolumeKey(keyCode)) consumedVolumeKeys.onDownConsumed(keyCode)
                     return true
                 }
             }
+            consumedVolumeKeys.onDownPassedThrough(keyCode)
         }
         return super.dispatchKeyEvent(event)
     }
@@ -266,7 +322,19 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
         return super.onKeyDown(keyCode, event)
     }
 
+    companion object {
+        init {
+            System.loadLibrary("readestlib")
+        }
+
+        // Implemented in src-tauri/src/android/eink.rs.
+        @JvmStatic external fun isEinkDevice(): Boolean
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The manifest theme's dark window background shows until the WebView exists;
+        // on e-ink that dark-to-white flip is a full-panel flash (#7346).
+        if (isEinkDevice()) setTheme(R.style.Theme_readest_Eink)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
@@ -326,6 +394,18 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
         // a process death behind the picker, #1217) is stashed and replayed
         // from load() instead of being dropped.
         NativeBridgePlugin.deliverActivityResult(requestCode, resultCode, data)
+    }
+
+    // A pen engine sends its gestures to the registered app instead of the
+    // system, so hold the registration only while Readest is in front.
+    override fun onResume() {
+        super.onResume()
+        penEngines.forEach { it.register() }
+    }
+
+    override fun onPause() {
+        penEngines.forEach { it.unregister() }
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {

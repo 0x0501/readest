@@ -1,0 +1,1 @@
+../../../docker/volumes/db/migrations/033_add_book_notes_crosspoint.sql

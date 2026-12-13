@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -29,6 +30,10 @@ describe('getTTSMiniPlayerBottomOffset', () => {
     expect(
       getTTSMiniPlayerBottomOffset(settings({}), { barVisible: true, usesMobileBar: false }),
     ).toBe(60);
+  });
+
+  it('rides above the Paragraph Mode bar while it shows, with an 8px gap', () => {
+    expect(getTTSMiniPlayerBottomOffset(settings({}), { paragraphBarOffset: 80 })).toBe(88);
   });
 
   it('rides above an expanded action panel with an 8px gap', () => {

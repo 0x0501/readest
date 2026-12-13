@@ -1,5 +1,14 @@
 import type { Db } from '@/libs/db';
-import { linkedBookHash, findLinkCandidates, insertDocumentLink } from '@/libs/crosspointQueries';
+import {
+  booksWithFilename,
+  findLinkCandidates,
+  hasBook,
+  insertDocumentLink,
+  linkedBookHash,
+  moveCrosspointNotes,
+} from '@/libs/crosspointQueries';
+import type { BookFormat } from '@/types/book';
+import { isAbsEbook } from '@/utils/audiobook';
 import { md5 } from 'js-md5';
 import { NextResponse } from 'next/server';
 
@@ -66,11 +75,13 @@ export const authenticateDevice = async (
 };
 
 // A reader's KOSync document id is the partial MD5 of its file. CrossPoint's
-// "Optimize EPUB" upload rewrites a book, so that copy's id matches no Readest
-// book. Its first progress upload links it to the library book by title and
-// author (sent with KOSync "Send metadata"); later syncs and reading
-// sessions follow the link. Both helpers report a database error, like a
-// query, so a route never syncs a linked copy under its own id instead.
+// "Optimize EPUB" upload rewrites a book, and an ebook streamed from
+// Audiobookshelf is keyed by its abs:// path rather than its bytes, so the
+// copy's id matches no Readest book. Its first progress upload links it to
+// the library book by title and author (sent with KOSync "Send metadata");
+// later syncs and reading sessions follow the link. Both helpers report a
+// database error, like a query, so a route never syncs a linked copy under its
+// own id instead.
 
 interface Link {
   bookHash: string | null;
@@ -79,48 +90,94 @@ interface Link {
 
 const NO_LINK: Link = { bookHash: null, error: null };
 
-/** The library book a rewritten copy was linked to (null if none). */
-export const linkedBook = async (db: Db, userId: string, document: string): Promise<Link> => {
+const recent = (book: { updated_at?: unknown }) => Date.parse(String(book.updated_at)) || 0;
+
+const saveLink = async (
+  db: Db,
+  userId: string,
+  document: string,
+  bookHash: string,
+): Promise<Link> => {
   try {
-    return { bookHash: await linkedBookHash(db, userId, document), error: null };
+    // The reader syncs clippings before progress, so the copy's first clippings
+    // were saved under its own id. They move before the link is saved: once
+    // linked, the copy's id is never read again, so a failed move fails this
+    // sync and the next one tries again.
+    await moveCrosspointNotes(db, userId, document, bookHash);
+    await insertDocumentLink(db, userId, document, bookHash);
+    return { bookHash, error: null };
   } catch (error) {
     return { bookHash: null, error };
+  }
+};
+
+/**
+ * The library book a reader's document is (null if none, or if it is the
+ * book's own id): a linked copy, or the book imported under the file name it
+ * is the md5 of. A reader set to match documents by file name sends that, as
+ * KOReader does, and its first request links it.
+ */
+export const resolveDocument = async (db: Db, userId: string, document: string): Promise<Link> => {
+  let named: Awaited<ReturnType<typeof booksWithFilename>>;
+  try {
+    const linked = await linkedBookHash(db, userId, document);
+    if (linked) return { bookHash: linked, error: null };
+    if (await hasBook(db, userId, document)) return NO_LINK;
+    named = await booksWithFilename(db, userId);
+  } catch (error) {
+    return { bookHash: null, error };
+  }
+  const [book] = named
+    .filter((b) => typeof b.original_filename === 'string' && md5(b.original_filename) === document)
+    .sort((a, b) => recent(b) - recent(a));
+  return book ? saveLink(db, userId, document, book.book_hash) : NO_LINK;
+};
+
+// The books row stores metadata as a JSON string.
+export const parseMetadata = (value: unknown) => {
+  try {
+    return typeof value === 'string' ? JSON.parse(value) : value;
+  } catch {
+    return null;
   }
 };
 
 const normalizeText = (value: unknown) =>
   typeof value === 'string' ? value.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase() : '';
 
+export interface LibraryBook {
+  book_hash: string;
+  title: string;
+  author: string;
+  metadata: unknown;
+}
+
+// Commas and parentheses were PostgREST or() syntax, and %, *, \ and " are
+// pattern or quoting characters: each becomes a one-character wildcard. The
+// exact comparison happens in pickByTitle.
+const titlePattern = (title: string) => title.trim().replace(/[,()%*\\"]/g, '_');
+
 /**
- * Links a copy to the library EPUB with its title. When titles collide, the
- * book must also share the copy's first author, and of several such books
- * (the same book imported twice, another edition) the most recently read one
- * wins. No book when the copy is Readest's own file or none fits.
+ * Of the candidate books, the EPUB or Audiobookshelf ebook a reader's copy
+ * titled `title` by `authors` is. When titles collide, the book must also
+ * share the copy's first author, and of several such books (the same book
+ * imported twice, another edition) the most recently read one wins.
  */
-export const linkCopy = async (
-  db: Db,
-  userId: string,
-  document: string,
-  metadata: unknown,
-): Promise<Link> => {
-  const { title, authors } = (metadata ?? {}) as Record<string, unknown>;
+const pickByTitle = (
+  books: Awaited<ReturnType<typeof findLinkCandidates>>,
+  title: unknown,
+  authors: unknown,
+) => {
   const wanted = normalizeText(title);
-  if (!wanted) return NO_LINK;
-  // Commas and parentheses are or() syntax, and %, *, \ and " are pattern or
-  // quoting characters: each becomes a one-character wildcard. The exact
-  // comparison happens below.
-  const pattern = String(title)
-    .trim()
-    .replace(/[,()%*\\"]/g, '_');
-  let data: Awaited<ReturnType<typeof findLinkCandidates>>;
-  try {
-    data = await findLinkCandidates(db, userId, document, pattern);
-  } catch (error) {
-    return { bookHash: null, error };
-  }
-  if (!data || data.some((book) => book.book_hash === document)) return NO_LINK;
-  let matches = data.filter(
-    (book) => normalizeText(book.source_title) === wanted || normalizeText(book.title) === wanted,
+  // An Audiobookshelf audiobook of the same title is not the copy's book.
+  let matches = books.filter(
+    (book) =>
+      (book.format === 'EPUB' ||
+        isAbsEbook({
+          format: book.format as BookFormat,
+          metadata: parseMetadata(book.metadata),
+        })) &&
+      (normalizeText(book.source_title) === wanted || normalizeText(book.title) === wanted),
   );
   // The reader joins every dc:creator with ", "; Readest lists a book's
   // authors with ", ", " and ", " & " or "、" between them.
@@ -130,16 +187,55 @@ export const linkCopy = async (
   if (matches.length > 1) {
     matches = author ? matches.filter((book) => firstAuthor(book) === author) : [];
   }
-  const recent = (book: (typeof matches)[number]) => Date.parse(String(book.updated_at)) || 0;
-  const [book] = matches.sort((a, b) => recent(b) - recent(a));
-  if (!book) return NO_LINK;
-  const bookHash = book.book_hash as string;
+  return matches.sort((a, b) => recent(b) - recent(a))[0] ?? null;
+};
+
+/** The library book a reader's book titled `title` by `authors` is, or null. */
+export const findBookByTitle = async (
+  db: Db,
+  userId: string,
+  title: unknown,
+  authors: unknown,
+): Promise<{ book: LibraryBook | null; error: unknown }> => {
+  if (!normalizeText(title)) return { book: null, error: null };
   try {
-    await insertDocumentLink(db, userId, document, bookHash);
-    return { bookHash, error: null };
+    const data = await findLinkCandidates(db, userId, titlePattern(String(title)));
+    const book = pickByTitle(data, title, authors);
+    return {
+      book: book && {
+        book_hash: book.book_hash,
+        title: book.title ?? '',
+        author: book.author ?? '',
+        metadata: book.metadata,
+      },
+      error: null,
+    };
+  } catch (error) {
+    return { book: null, error };
+  }
+};
+
+/**
+ * Links a copy to the library EPUB or Audiobookshelf ebook with its title
+ * (pickByTitle). No book when the copy is Readest's own file or none fits.
+ */
+export const linkCopy = async (
+  db: Db,
+  userId: string,
+  document: string,
+  metadata: unknown,
+): Promise<Link> => {
+  const { title, authors } = (metadata ?? {}) as Record<string, unknown>;
+  if (!normalizeText(title)) return NO_LINK;
+  let data: Awaited<ReturnType<typeof findLinkCandidates>>;
+  try {
+    data = await findLinkCandidates(db, userId, titlePattern(String(title)), document);
   } catch (error) {
     return { bookHash: null, error };
   }
+  if (data.some((book) => book.book_hash === document)) return NO_LINK;
+  const book = pickByTitle(data, title, authors);
+  return book ? saveLink(db, userId, document, book.book_hash) : NO_LINK;
 };
 
 /** A book config's `[current, total]` progress, stored as a JSON string. */

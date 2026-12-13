@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, test } from 'vitest';
 import {
   buildRemotePayload,
@@ -82,6 +83,42 @@ describe('wire envelope (frozen)', () => {
   test('buildRemotePayload omits the count when the user never set one', () => {
     const p = buildRemotePayload(book, config, 'dev-1');
     expect(p.referencePageCount).toBeUndefined();
+  });
+
+  // Issue #8245: a book's own custom CSS travels with its clock, as literal
+  // values, outside config so the scalar spread never replaces viewSettings.
+  test('buildRemotePayload carries the book stylesheets and their clock outside config', () => {
+    const withCSS = {
+      ...config,
+      viewSettings: {
+        fontSize: 14,
+        userStylesheet: 'img { display: none; }',
+        userUIStylesheet: '',
+        userStylesheetsUpdatedAt: 200,
+      },
+    } as unknown as BookConfig;
+    const p = buildRemotePayload(book, withCSS, 'dev-1');
+    expect(p.userStylesheets).toEqual({
+      userStylesheet: 'img { display: none; }',
+      userUIStylesheet: '',
+      userStylesheetsUpdatedAt: 200,
+    });
+    expect('viewSettings' in p.config).toBe(false);
+    expect(parseRemotePayload(JSON.stringify(p))?.userStylesheets).toEqual(p.userStylesheets);
+  });
+
+  test('buildRemotePayload omits the stylesheets of a book whose CSS was never applied', () => {
+    const p = buildRemotePayload(book, config, 'dev-1');
+    expect(p.userStylesheets).toBeUndefined();
+  });
+
+  test('buildRemotePayload carries the synced read-aloud packs outside config', () => {
+    const withPacks = { ...config, ttsPacks: { webdav: ['3-a.mp3'] } } as BookConfig;
+    const p = buildRemotePayload(book, withPacks, 'dev-1');
+    expect(p.ttsPacks).toEqual({ webdav: ['3-a.mp3'] });
+    // Outside config: the scalar spread in mergeBookConfig must never replace it.
+    expect('ttsPacks' in p.config).toBe(false);
+    expect(parseRemotePayload(JSON.stringify(p))?.ttsPacks).toEqual({ webdav: ['3-a.mp3'] });
   });
 
   test('parseRemotePayload rejects null / non-JSON / wrong schema', () => {

@@ -17,11 +17,11 @@
 // a server added mid-session becomes reachable without restarting the proxy.
 
 import { invoke } from '@tauri-apps/api/core';
-import { isTauriAppPlatform } from '@/services/environment';
+import { stat } from '@tauri-apps/plugin-fs';
+import { getInitializedAppService, isTauriAppPlatform } from '@/services/environment';
 import { useABSServerStore } from '@/store/absServerStore';
 import type { ABSServer } from '@/types/audiobookshelf';
 import { useSettingsStore } from '@/store/settingsStore';
-import { getOSPlatform } from '@/utils/misc';
 import { allowsSelfSignedCert } from '@/utils/tls';
 
 /**
@@ -68,7 +68,12 @@ const absServerOrigins = (): { origins: Set<string>; strict: Set<string> } => {
 /** The BookOrbit server's origin when the user verifies its certificate. */
 const strictBookOrbitOrigin = (): string | null => {
   const bookorbit = useSettingsStore.getState().settings?.bookorbit;
-  if (!bookorbit?.serverUrl || !bookorbit.password || allowsSelfSignedCert(bookorbit)) return null;
+  if (
+    !bookorbit?.serverUrl ||
+    !(bookorbit.password || bookorbit.apiKey) ||
+    allowsSelfSignedCert(bookorbit)
+  )
+    return null;
   try {
     return new URL(bookorbit.serverUrl).origin;
   } catch {
@@ -102,7 +107,7 @@ export interface MediaProxyGrant {
  * with a fresh credential replaces the one it supersedes.
  */
 export const getMediaProxyBase = async (grant?: MediaProxyGrant): Promise<string | null> => {
-  if (!isTauriAppPlatform() || getOSPlatform() === 'ios') return null;
+  if (!isTauriAppPlatform() || getInitializedAppService()?.isIOSApp) return null;
   try {
     // A certificate belongs to the origin, so servers sharing one share its
     // policy: an origin any of them verifies is verified for all of them, in
@@ -130,3 +135,41 @@ export const getMediaProxyBase = async (grant?: MediaProxyGrant): Promise<string
 /** The proxied form of an absolute track URL (token query included). */
 export const proxiedMediaUrl = (base: string, upstreamUrl: string): string =>
   `${base}/media?u=${encodeURIComponent(upstreamUrl)}`;
+
+/**
+ * A loopback URL serving bytes [start, end) of a local file, with `Range`
+ * support, so a media element can stream and seek audio stored inside a book
+ * without the file being read into the WebView first. Null where there is no
+ * proxy (see getMediaProxyBase) or the file is outside the asset scope.
+ */
+export const getMediaFileUrl = async (
+  path: string,
+  start: number,
+  end: number,
+  contentType: string,
+): Promise<string | null> => {
+  if (!isTauriAppPlatform() || getInitializedAppService()?.isIOSApp) return null;
+  try {
+    return await invoke<string>('get_media_file_url', { path, start, end, contentType });
+  } catch (error) {
+    console.warn('media proxy cannot serve the book file:', error);
+    return null;
+  }
+};
+
+/**
+ * getMediaFileUrl for a whole local audio file. On desktop the asset protocol
+ * answers a range request with at most 1,000 KiB, and macOS WebKit gives up on
+ * a recording whose index is bigger than that: a long M4B reports "The
+ * operation is not supported" and stays silent (#6848).
+ */
+export const getLocalMediaUrl = async (
+  path: string,
+  contentType: string,
+): Promise<string | null> => {
+  const size = await stat(path).then(
+    (info) => info.size,
+    () => null,
+  );
+  return size === null ? null : await getMediaFileUrl(path, 0, size, contentType);
+};

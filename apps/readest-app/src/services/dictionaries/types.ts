@@ -24,6 +24,8 @@ export interface DictionaryLookupContext {
   signal: AbortSignal;
   /** Tab pane to render into. Provider populates this; never touch `document` selectors. */
   container: HTMLElement;
+  /** Reveal content written while an incremental lookup is still running. */
+  onUpdate?(): void;
   /**
    * Called when the provider intercepts an in-popup link click and wants the
    * shell to navigate (push to per-tab history). Optional — providers without
@@ -48,7 +50,8 @@ export interface DictionaryLookupContext {
   autoPlayPronunciation?: boolean;
   /**
    * Where the looked-up text was selected in the book (#5544). Only the AI
-   * context dictionary reads it; absent for words reached by in-popup links.
+   * context dictionary and the X-Ray read it; absent for words reached by
+   * in-popup links.
    */
   selection?: DictionarySelectionContext;
 }
@@ -58,6 +61,7 @@ export interface DictionarySelectionContext {
   before: string;
   /** Text right after the selection (its paragraph and the next one). */
   after: string;
+  bookKey?: string;
   bookTitle?: string;
   bookAuthor?: string;
   /** Language to explain the selection in: the book's translation target. */
@@ -234,10 +238,33 @@ export interface DictionarySettings {
    */
   autoPlayPronunciation?: boolean;
   /**
+   * Save every word looked up in the dictionary popup to the vocabulary
+   * builder with its sentence (#789). Unset means on.
+   */
+  saveLookupsToVocabulary?: boolean;
+  /**
+   * The dictionary whose entry Sync with Anki puts on the back of Readest's
+   * cards (#7728). Unset: cards get no entry.
+   */
+  ankiEntryProviderId?: string;
+  /** Use a full-screen native dictionary on iOS; unset keeps the compact presentation. */
+  systemDictionaryFullscreen?: boolean;
+  /**
    * Custom translator (OpenAI-compatible) the context dictionary asks
    * (#5544). Unset or stale ids fall back to the first available one.
    */
   contextTranslatorId?: string;
+  /** 'default', 'custom', or the id of a saved Custom Translator prompt. */
+  contextPromptId?: string;
+  contextSystemPrompt?: string;
+  /** Dictionary-only output cap. Zero means the provider's default. */
+  contextMaxOutputTokens?: number;
+  /** Read on into the X-Ray while reading. Off by default: it spends the user's tokens. */
+  xrayAutoUpdate?: boolean;
+  /** X-Ray's output cap, apart from the dictionary's. Zero means the provider's default. */
+  xrayMaxOutputTokens?: number;
+  /** Underline the names the X-Ray knows in the text; a tap opens their X-Ray (#8015). */
+  xrayInline?: boolean;
 }
 
 /** Stable ids for the built-in providers. */
@@ -246,6 +273,8 @@ export const BUILTIN_PROVIDER_IDS = {
   wikipedia: 'builtin:wikipedia',
   /** AI explanation of the selection in its passage, via a custom LLM translator (#5544). */
   context: 'builtin:context',
+  /** What the book has said about a name so far (#2709). */
+  xray: 'builtin:xray',
   /**
    * "Sentinel" id for the OS-native dictionary (macOS Dictionary.app via the
    * `dict://` URL scheme; iOS `UIReferenceLibraryViewController`; Android

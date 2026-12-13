@@ -16,6 +16,8 @@ import type { UserHighlightColor } from '@/types/book';
 
 // ── Tailwind / DaisyUI styles ───────────────────────────────────────────
 import '@/styles/globals.css';
+// The note card's relative timestamp needs dayjs's relativeTime plugin.
+import '@/utils/time';
 
 // ── Per-test state read by mocks ────────────────────────────────────────
 let mockUserColors: UserHighlightColor[] = [];
@@ -84,7 +86,7 @@ vi.mock('@/app/reader/utils/annotatorUtil', () => ({
 
 import AnnotationPopup from '@/app/reader/components/annotator/AnnotationPopup';
 import { annotationToolButtons } from '@/app/reader/components/annotator/AnnotationTools';
-import { DEFAULT_ANNOTATION_TOOLBAR_ITEMS } from '@/utils/annotationToolbar';
+import { DEFAULT_ANNOTATION_TOOLBAR_ITEMS, getToolbarGrid } from '@/utils/annotationToolbar';
 
 // ── Constants ───────────────────────────────────────────────────────────
 
@@ -150,7 +152,6 @@ const renderPopup = (
     <Wrapper>
       <AnnotationPopup
         bookKey='test'
-        dir='ltr'
         isVertical={isVertical}
         buttons={toolButtons.slice(0, actionCount)}
         notes={[]}
@@ -257,7 +258,6 @@ const renderInCell = (extra?: React.ReactNode) =>
     >
       <AnnotationPopup
         bookKey='test'
-        dir='ltr'
         isVertical={false}
         buttons={toolButtons}
         notes={[]}
@@ -333,7 +333,6 @@ describe('AnnotationPopup full-page selection (#6162)', () => {
       >
         <AnnotationPopup
           bookKey='test'
-          dir='ltr'
           isVertical={vertical}
           buttons={toolButtons}
           notes={[]}
@@ -457,5 +456,287 @@ describe('five-action toolbar', () => {
     expect(strip.getBoundingClientRect()[end]).toBeLessThanOrEqual(
       options.getBoundingClientRect()[end],
     );
+  });
+});
+
+// The row scrolls sideways when its buttons don't fit (all 11 tools need more
+// than the toolbar's 300px), but never up and down: the invisible daisyUI
+// tooltip tail under each button reaches the row's bottom edge, and in Safari
+// that let a wheel nudge the row by a pixel (#7434).
+describe('toolbar button row', () => {
+  it('scrolls sideways only', () => {
+    const { container } = renderPopup();
+    const row = container.querySelector<HTMLElement>('.selection-buttons')!;
+    expect(getComputedStyle(row).overflowX).toBe('auto');
+    expect(getComputedStyle(row).overflowY).toBe('hidden');
+  });
+});
+
+// A note opens as its own bordered card inside the toolbar's popup box. The
+// card must cover that box exactly: inset by the box's 1px border it left the
+// box's frame showing around it, and with the triangle below, the triangle's
+// fill missed the card's border and drew a line across its base.
+describe('note card over the popup box', () => {
+  const NOTE_Y = 200;
+  const note = {
+    id: 'n1',
+    type: 'annotation' as const,
+    cfi: 'epubcfi(/6/4!/4)',
+    note: 'The curious girl who falls down the rabbit hole',
+    text: 'Alice',
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  type Dir = 'up' | 'down' | 'left' | 'right';
+  const renderNote = (dir: Dir, eink: boolean, editor = false) => {
+    // Horizontal text: the box sits above the text (triangle 'up', pointing
+    // down at it from the box's bottom) or below it ('down'). Vertical text:
+    // the box sits to the text's left ('left', triangle on the box's right)
+    // or right ('right'). The vertical box swaps the toolbar's width and height.
+    const isVertical = dir === 'left' || dir === 'right';
+    const boxW = isVertical ? POPUP_H : POPUP_W;
+    const boxH = isVertical ? POPUP_W : POPUP_H;
+    const at = { x: 200, y: NOTE_Y };
+    const position = {
+      up: { x: at.x, y: at.y - boxH },
+      down: { x: at.x, y: at.y },
+      left: { x: at.x - boxW, y: 20 },
+      right: { x: at.x, y: 20 },
+    }[dir];
+    const triangle = {
+      up: { x: at.x + boxW / 2, y: at.y },
+      down: { x: at.x + boxW / 2, y: at.y - 7 },
+      left: { x: at.x, y: 20 + boxH / 2 },
+      right: { x: at.x - 7, y: 20 + boxH / 2 },
+    }[dir];
+    return render(
+      <div data-theme='default-light' data-eink={eink ? 'true' : undefined}>
+        <AnnotationPopup
+          bookKey='test'
+          isVertical={isVertical}
+          buttons={toolButtons}
+          notes={editor ? [] : [note]}
+          noteEditor={editor ? { value: note.note, onSave: vi.fn(), onCancel: vi.fn() } : null}
+          position={{ dir, point: position }}
+          trianglePosition={{ dir, point: triangle }}
+          highlightOptionsVisible={false}
+          selectedStyle='highlight'
+          selectedColor='yellow'
+          popupWidth={POPUP_W}
+          popupHeight={POPUP_H}
+          onHighlight={vi.fn()}
+          onDismiss={vi.fn()}
+        />
+      </div>,
+    );
+  };
+
+  // The triangle's edge, and the two edges across from it, must coincide.
+  const edges = {
+    up: ['bottom', 'left', 'right'],
+    down: ['top', 'left', 'right'],
+    left: ['right', 'top', 'bottom'],
+    right: ['left', 'top', 'bottom'],
+  } as const;
+
+  it.each(
+    (['up', 'down', 'left', 'right'] as const).flatMap((dir) =>
+      [false, true].map((eink) => [dir, eink] as const),
+    ),
+  )('triangle %s, e-ink %s: the card and the editor cover the box', (dir, eink) => {
+    // The note card, then the note editor that opens in the same box.
+    for (const [editor, selector] of [
+      [false, '.annotation-notes .popup-container'],
+      [true, '.annotation-note-editor'],
+    ] as const) {
+      const { container, unmount } = renderNote(dir, eink, editor);
+      const box = (
+        container.querySelector('#popup-container') as HTMLElement
+      ).getBoundingClientRect();
+      const panel = (container.querySelector(selector) as HTMLElement).getBoundingClientRect();
+      const pick = (r: DOMRect) => Object.fromEntries(edges[dir].map((e) => [e, r[e]]));
+      expect({ selector, ...pick(panel) }).toEqual({ selector, ...pick(box) });
+      unmount();
+    }
+  });
+});
+
+// #8013: past the tools that fit, the toolbar scrolled the rest out of sight
+// with no scrollbar. They wrap onto a second row, with the style/color strip
+// clear of both.
+describe('a toolbar with more tools than fit', () => {
+  const allTools = annotationToolButtons.map(({ label, Icon }) => ({
+    tooltipText: label,
+    Icon,
+    onClick: vi.fn(),
+  }));
+  const { rows, columns } = getToolbarGrid(allTools.length, POPUP_W);
+
+  it.each([
+    'up',
+    'down',
+    'left',
+    'right',
+  ] as const)('shows every tool, in rows, with the strip beside them (%s)', async (dir) => {
+    const vertical = dir === 'left' || dir === 'right';
+    const point = { x: 200, y: 200 };
+    const { container } = render(
+      <div style={{ position: 'fixed', left: 0, top: 0, width: 700, height: 600 }}>
+        <AnnotationPopup
+          bookKey='test'
+          isVertical={vertical}
+          buttons={allTools}
+          notes={[]}
+          position={{ dir, point }}
+          trianglePosition={{ dir, point: { x: point.x, y: point.y + 20 } }}
+          highlightOptionsVisible
+          selectedStyle='highlight'
+          selectedColor='yellow'
+          popupWidth={POPUP_W}
+          popupHeight={POPUP_H * rows}
+          toolbarColumns={columns}
+          onHighlight={vi.fn()}
+          onDismiss={vi.fn()}
+        />
+      </div>,
+    );
+    const popup = container.querySelector<HTMLElement>('#popup-container')!.getBoundingClientRect();
+    const tools = [...container.querySelectorAll('.selection-buttons button')].map((button) =>
+      button.getBoundingClientRect(),
+    );
+    expect(rows).toBe(2);
+    expect(tools).toHaveLength(allTools.length);
+    for (const tool of tools) {
+      expect(tool.left).toBeGreaterThanOrEqual(popup.left);
+      expect(tool.right).toBeLessThanOrEqual(popup.right);
+      expect(tool.top).toBeGreaterThanOrEqual(popup.top);
+      expect(tool.bottom).toBeLessThanOrEqual(popup.bottom);
+    }
+    const lines = new Set(tools.map((tool) => Math.round(vertical ? tool.left : tool.top)));
+    expect(lines.size).toBe(rows);
+
+    const options = container.querySelector<HTMLElement>('.highlight-options')!;
+    await vi.waitFor(() => {
+      for (const button of options.querySelectorAll('button')) {
+        const rect = button.getBoundingClientRect();
+        const clear = vertical
+          ? rect.right <= popup.left || rect.left >= popup.right
+          : rect.bottom <= popup.top || rect.top >= popup.bottom;
+        expect(clear).toBe(true);
+      }
+    });
+  });
+});
+
+// A separator groups the tools: a line midway between two tools of one row,
+// and never at the start of a wrapped row, where there is no tool before it.
+describe('toolbar separators', () => {
+  const tools = (separatorsBefore: number[]) =>
+    annotationToolButtons.map(({ label, Icon }, index) => ({
+      tooltipText: label,
+      Icon,
+      onClick: vi.fn(),
+      separatorBefore: separatorsBefore.includes(index),
+    }));
+
+  // A placement: the toolbar's direction and the book's.
+  const layouts = [
+    { vertical: false, rtl: false },
+    { vertical: false, rtl: true },
+    { vertical: true, rtl: false },
+  ];
+
+  const renderPopup = (
+    buttons: ReturnType<typeof tools>,
+    { vertical, rtl }: (typeof layouts)[number],
+    size: { width: number; height: number; columns?: number },
+  ) => {
+    const dir = vertical ? 'left' : 'up';
+    const point = { x: 200, y: 200 };
+    const { container } = render(
+      <div
+        dir={rtl ? 'rtl' : 'ltr'}
+        style={{ position: 'fixed', left: 0, top: 0, width: 700, height: 600 }}
+      >
+        <AnnotationPopup
+          bookKey='test'
+          isVertical={vertical}
+          buttons={buttons}
+          notes={[]}
+          position={{ dir, point }}
+          trianglePosition={{ dir, point: { x: point.x, y: point.y + 20 } }}
+          highlightOptionsVisible={false}
+          selectedStyle='highlight'
+          selectedColor='yellow'
+          popupWidth={size.width}
+          popupHeight={size.height}
+          toolbarColumns={size.columns}
+          onHighlight={vi.fn()}
+          onDismiss={vi.fn()}
+        />
+      </div>,
+    );
+    const rectOf = (el: Element) => el.getBoundingClientRect();
+    return {
+      popup: rectOf(container.querySelector('#popup-container')!),
+      tools: [...container.querySelectorAll('.selection-buttons button')].map(rectOf),
+      lines: [...container.querySelectorAll('.toolbar-separator')].map(rectOf),
+    };
+  };
+
+  // Along the toolbar's direction: the line sits midway between the two tools.
+  const expectMidway = (vertical: boolean, line: DOMRect, before: DOMRect, after: DOMRect) => {
+    const center = (rect: DOMRect) =>
+      vertical ? (rect.top + rect.bottom) / 2 : (rect.left + rect.right) / 2;
+    expect(Math.abs(center(line) - (center(before) + center(after)) / 2)).toBeLessThanOrEqual(1);
+  };
+
+  it.each(layouts)('draws a line midway between the tools of one row (%o)', (layout) => {
+    const buttons = tools([2]).slice(0, 4);
+    const {
+      popup,
+      tools: rects,
+      lines,
+    } = renderPopup(buttons, layout, {
+      width: 4 * 44 + 12,
+      height: 44,
+    });
+    expect(lines).toHaveLength(1);
+    expectMidway(layout.vertical, lines[0]!, rects[1]!, rects[2]!);
+    for (const tool of rects) {
+      expect(tool.left).toBeGreaterThanOrEqual(popup.left);
+      expect(tool.right).toBeLessThanOrEqual(popup.right);
+      expect(tool.top).toBeGreaterThanOrEqual(popup.top);
+      expect(tool.bottom).toBeLessThanOrEqual(popup.bottom);
+    }
+  });
+
+  it.each(
+    layouts,
+  )('in wrapped rows, draws it on the grid line and none at a row start (%o)', (layout) => {
+    const buttons = tools([3, 5, 8]).slice(0, 10);
+    const { rows, columns } = getToolbarGrid(buttons.length, POPUP_W);
+    expect(columns).toBe(5);
+    const { tools: rects, lines } = renderPopup(buttons, layout, {
+      width: POPUP_W,
+      height: POPUP_H * rows,
+      columns,
+    });
+    // Tool 5 starts the second row, so its separator draws nothing.
+    expect(lines).toHaveLength(2);
+    for (const [line, after] of [
+      [lines[0]!, 3],
+      [lines[1]!, 8],
+    ] as const) {
+      expectMidway(layout.vertical, line, rects[after - 1]!, rects[after]!);
+    }
+  });
+
+  it('a toolbar without separators draws no line', () => {
+    const { lines } = renderPopup(tools([]).slice(0, 4), layouts[0]!, {
+      width: 4 * 44,
+      height: 44,
+    });
+    expect(lines).toHaveLength(0);
   });
 });

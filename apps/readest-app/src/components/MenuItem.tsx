@@ -21,6 +21,7 @@ interface MenuItemProps {
   children?: React.ReactNode;
   siblings?: React.ReactNode;
   detailsOpen?: boolean;
+  onDetailsToggle?: (open: boolean) => void;
   onClick?: () => void;
   setIsDropdownOpen?: (isOpen: boolean) => void;
 }
@@ -41,6 +42,7 @@ const MenuItem: React.FC<MenuItemProps> = ({
   children,
   siblings,
   detailsOpen = false,
+  onDetailsToggle,
   onClick,
   setIsDropdownOpen,
 }) => {
@@ -114,14 +116,17 @@ const MenuItem: React.FC<MenuItemProps> = ({
           <details
             className='w-full min-w-0'
             open={detailsOpen}
-            onToggle={(e) => setIsDetailsOpen(e.currentTarget.open)}
+            onToggle={(e) => {
+              setIsDetailsOpen(e.currentTarget.open);
+              onDetailsToggle?.(e.currentTarget.open);
+            }}
           >
             <summary
               role='button'
               tabIndex={0}
               aria-expanded={isDetailsOpen}
               className={clsx(
-                'hover:bg-base-300 text-base-content cursor-pointer rounded-md p-1 py-[10px] pr-3',
+                'hover:bg-base-300 text-base-content cursor-pointer rounded-md p-1 py-[10px] pe-3',
                 disabled && 'btn-disabled cursor-not-allowed text-gray-400',
                 buttonClass,
               )}

@@ -40,6 +40,7 @@ const DEFAULT_DICTIONARY_SETTINGS: DictionarySettings = {
     BUILTIN_PROVIDER_IDS.wiktionary,
     BUILTIN_PROVIDER_IDS.wikipedia,
     BUILTIN_PROVIDER_IDS.context,
+    BUILTIN_PROVIDER_IDS.xray,
     ...BUILTIN_WEB_ORDER,
   ],
   providerEnabled: {
@@ -52,6 +53,7 @@ const DEFAULT_DICTIONARY_SETTINGS: DictionarySettings = {
     // Opt-in: it needs an OpenAI-compatible custom translator and spends
     // the user's own API tokens on every lookup.
     [BUILTIN_PROVIDER_IDS.context]: false,
+    [BUILTIN_PROVIDER_IDS.xray]: false,
     [BUILTIN_WEB_SEARCH_IDS.google]: false,
     [BUILTIN_WEB_SEARCH_IDS.urban]: false,
     [BUILTIN_WEB_SEARCH_IDS.merriamWebster]: false,
@@ -125,8 +127,23 @@ interface DictionaryStoreState {
   setFontScale(scale: number): void;
   /** Auto-play a looked-up word's bundled pronunciation audio (#6265). */
   setAutoPlayPronunciation(enabled: boolean): void;
+  setSaveLookupsToVocabulary(enabled: boolean): void;
+  setSystemDictionaryFullscreen(enabled: boolean): void;
+  /** Pick the dictionary whose entry goes on Readest's Anki cards (#7728). */
+  setAnkiEntryProviderId(id: string | undefined): void;
   /** Pick the custom translator the context dictionary asks (#5544). */
   setContextTranslatorId(id: string): void;
+  setContextOptions(
+    options: Pick<
+      DictionarySettings,
+      | 'contextPromptId'
+      | 'contextSystemPrompt'
+      | 'contextMaxOutputTokens'
+      | 'xrayAutoUpdate'
+      | 'xrayMaxOutputTokens'
+      | 'xrayInline'
+    >,
+  ): void;
 
   /** Add a custom web search (id is generated). Appended + enabled by default. */
   addWebSearch(name: string, urlTemplate: string): WebSearchEntry;
@@ -143,8 +160,8 @@ interface DictionaryStoreState {
    */
   applyRemoteDictionarySettings(patch: Partial<DictionarySettings>): void;
 
-  /** Hydrate from `settings.customDictionaries` + `settings.dictionarySettings` + check on-disk availability. */
-  loadCustomDictionaries(envConfig: EnvConfigType): Promise<void>;
+  /** Hydrate settings and check on-disk availability; return whether loading succeeded. */
+  loadCustomDictionaries(envConfig: EnvConfigType): Promise<boolean>;
   /**
    * Persist current state back into settings (which then syncs to
    * cloud). Pass `{ publishOrderChange: true }` from explicit user
@@ -460,10 +477,32 @@ export const useCustomDictionaryStore = create<DictionaryStoreState>((set, get) 
     }));
   },
 
+  setSaveLookupsToVocabulary: (enabled) => {
+    set((state) => ({
+      settings: { ...state.settings, saveLookupsToVocabulary: enabled },
+    }));
+  },
+
+  setSystemDictionaryFullscreen: (enabled) => {
+    set((state) => ({
+      settings: { ...state.settings, systemDictionaryFullscreen: enabled },
+    }));
+  },
+
+  setAnkiEntryProviderId: (id) => {
+    set((state) => ({
+      settings: { ...state.settings, ankiEntryProviderId: id },
+    }));
+  },
+
   setContextTranslatorId: (id) => {
     set((state) => ({
       settings: { ...state.settings, contextTranslatorId: id },
     }));
+  },
+
+  setContextOptions: (options) => {
+    set((state) => ({ settings: { ...state.settings, ...options } }));
   },
 
   addWebSearch: (name, urlTemplate) => {
@@ -534,9 +573,8 @@ export const useCustomDictionaryStore = create<DictionaryStoreState>((set, get) 
 
   loadCustomDictionaries: async (envConfig) => {
     try {
-      const { settings } = useSettingsStore.getState();
-      const persisted = settings?.customDictionaries ?? [];
-      const persistedSettings = settings?.dictionarySettings ?? DEFAULT_DICTIONARY_SETTINGS;
+      const saved = useSettingsStore.getState().settings?.customDictionaries;
+      const persisted = saved ?? [];
       const appService = await envConfig.getAppService();
       const pluginDictionaries = persisted.filter(
         (dict) => !dict.deletedAt && dict.kind === 'plugin',
@@ -580,6 +618,14 @@ export const useCustomDictionaryStore = create<DictionaryStoreState>((set, get) 
         }),
       );
 
+      // An import adds to the store and the saved list while the file checks
+      // run: check the list it saved instead of putting back the old one. A
+      // preference save rewrites the list with the same entries; that's no change.
+      const latest = useSettingsStore.getState().settings?.customDictionaries;
+      if (latest !== saved && JSON.stringify(latest) !== JSON.stringify(saved)) {
+        return await get().loadCustomDictionaries(envConfig);
+      }
+
       // Self-healing reconciliation: drop providerOrder / providerEnabled
       // entries whose customDictionaries row is tombstoned. Without this,
       // a prior partial cleanup (e.g. a remote tombstone arriving while
@@ -591,6 +637,9 @@ export const useCustomDictionaryStore = create<DictionaryStoreState>((set, get) 
       const tombstonedIds = new Set(persisted.filter((d) => d.deletedAt).map((d) => d.id));
       const dropTombstoned = (id: string) => !tombstonedIds.has(id);
 
+      // File checks can outlive a settings edit; hydrate the latest saved values.
+      const persistedSettings =
+        useSettingsStore.getState().settings?.dictionarySettings ?? DEFAULT_DICTIONARY_SETTINGS;
       // Merge defaults to back-fill any missing keys (e.g. new builtin added in a release).
       // For providerOrder, we append any newly-defaulted ids (like the
       // built-in web searches added in this release) so existing users see
@@ -651,11 +700,22 @@ export const useCustomDictionaryStore = create<DictionaryStoreState>((set, get) 
         autoPlayPronunciation:
           persistedSettings.autoPlayPronunciation ??
           DEFAULT_DICTIONARY_SETTINGS.autoPlayPronunciation,
+        saveLookupsToVocabulary: persistedSettings.saveLookupsToVocabulary,
+        ankiEntryProviderId: persistedSettings.ankiEntryProviderId,
+        systemDictionaryFullscreen: persistedSettings.systemDictionaryFullscreen ?? false,
         contextTranslatorId: persistedSettings.contextTranslatorId,
+        contextPromptId: persistedSettings.contextPromptId,
+        contextSystemPrompt: persistedSettings.contextSystemPrompt,
+        contextMaxOutputTokens: persistedSettings.contextMaxOutputTokens,
+        xrayAutoUpdate: persistedSettings.xrayAutoUpdate,
+        xrayMaxOutputTokens: persistedSettings.xrayMaxOutputTokens,
+        xrayInline: persistedSettings.xrayInline,
       };
       set({ dictionaries, settings: settingsMerged });
+      return true;
     } catch (error) {
       console.error('Failed to load custom dictionaries settings:', error);
+      return false;
     }
   },
 
@@ -681,7 +741,7 @@ export const useCustomDictionaryStore = create<DictionaryStoreState>((set, get) 
         markExplicitProviderOrderPublish();
       }
       setSettings(next);
-      saveSettings(envConfig, next);
+      await saveSettings(envConfig, next);
     } catch (error) {
       console.error('Failed to save custom dictionaries settings:', error);
       throw error;

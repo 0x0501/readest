@@ -4,9 +4,14 @@ import { Insets } from '@/types/misc';
 import { useEnv } from '@/context/EnvContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useReaderStore } from '@/store/readerStore';
+import { useBookProgressValue, usePagePreview } from '@/store/readerProgressStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { eventDispatcher } from '@/utils/event';
-import { getHeaderBandGeometry, getMarginalInlinePadding } from '@/utils/insets';
+import {
+  getHeaderBandGeometry,
+  getMarginalInlinePadding,
+  getVerticalChromeBand,
+} from '@/utils/insets';
 import { getBookDataAttributes } from '@/utils/book';
 import {
   getChromeChip,
@@ -18,7 +23,6 @@ import { useBookDataStore } from '@/store/bookDataStore';
 
 interface SectionInfoProps {
   bookKey: string;
-  section?: string;
   showDoubleBorder: boolean;
   isScrolled: boolean;
   isVertical: boolean;
@@ -34,7 +38,6 @@ interface SectionInfoProps {
 
 const SectionInfo: React.FC<SectionInfoProps> = ({
   bookKey,
-  section,
   showDoubleBorder,
   isScrolled,
   isVertical,
@@ -47,6 +50,11 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
 }) => {
   const _ = useTranslation();
   const { appService } = useEnv();
+  // Subscribed here, not in the cell: a turn into the next section re-renders the title alone.
+  const liveSection = useBookProgressValue(bookKey, (p) => p.sectionLabel);
+  // The page a native turn is capturing under its cover, as in ProgressBar.
+  const preview = usePagePreview(bookKey);
+  const section = preview ? preview.progress.sectionLabel : liveSection;
   const { hoveredBookKey, getView, getViewSettings, setHoveredBookKey } = useReaderStore();
   const { systemUIVisible, statusBarHeight, isIPhoneDuo } = useThemeStore();
   const getBookData = useBookDataStore((s) => s.getBookData);
@@ -60,6 +68,7 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
   // into the notch instead of collapsing it (#5303).
   const band = getHeaderBandGeometry(topInset, viewSettings.marginTopPx);
   const maskHeight = Math.min(topInset, band.bottom);
+  const sideBand = getVerticalChromeBand(gridInsets.right, contentInsets.right - gridInsets.right);
 
   // The header band is reserved margin except for a fixed-layout book in
   // scrolled mode, where FoliateViewer pins scrollTop to 0 and the pages run
@@ -127,7 +136,7 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
             : blended
               ? 'text-white/75 mix-blend-difference font-light'
               : 'text-base-content font-light',
-          isVertical ? 'writing-vertical-rl max-h-[85%]' : 'top-0',
+          isVertical ? 'writing-vertical-rl max-h-[85%] leading-tight' : 'top-0',
           hidden && 'invisible',
         )}
         role='none'
@@ -139,12 +148,12 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
           ...(textColor ? { color: textColor } : {}),
           ...(isVertical
             ? {
-                top: `${(contentInsets.top - gridInsets.top) * 1.5}px`,
-                bottom: `${(contentInsets.bottom - gridInsets.bottom) * 1.5}px`,
+                top: `${gridInsets.top + (contentInsets.top - gridInsets.top) * 1.5}px`,
+                bottom: `${gridInsets.bottom + (contentInsets.bottom - gridInsets.bottom) * 1.5}px`,
                 right: showDoubleBorder
                   ? `calc(${contentInsets.right}px)`
-                  : `calc(${Math.max(0, contentInsets.right - 32)}px)`,
-                width: showDoubleBorder ? '32px' : `${contentInsets.right}px`,
+                  : `calc(${sideBand.offset}px)`,
+                width: showDoubleBorder ? '32px' : `${sideBand.width}px`,
               }
             : {
                 top: `${band.top}px`,
@@ -182,7 +191,14 @@ const SectionInfo: React.FC<SectionInfoProps> = ({
         <span
           aria-label={section ? _('Section Title') + `: ${section}` : ''}
           className={clsx(
-            'text-center',
+            // With the reading ruler on, the title paints above its dim panels
+            // and band (z-[5]), like the footer, while the band keeps its
+            // z-auto hit-testing: a ruler handle reaching into it and the
+            // handwriting canvas (a later z-auto sibling) still take their
+            // input there. A blended title stays under the ruler: differenced
+            // against the dimmed page it would turn gray on gray.
+            'pointer-events-none text-center',
+            viewSettings.readingRulerEnabled && !blended && 'z-[6]',
             isVertical ? '' : 'line-clamp-1',
             // Shrink-wraps around the title (the span is a flex item), so the
             // header never becomes the full-width opaque bar of #4157.

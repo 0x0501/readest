@@ -1,7 +1,9 @@
+// @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import useShortcuts, { KeyActionHandlers } from '@/hooks/useShortcuts';
 import { eventDispatcher } from '@/utils/event';
+import { MEDIA_HIGHLIGHT_KEY } from '@/utils/shortcutKeys';
 
 interface ShortcutHarnessProps {
   actions: KeyActionHandlers;
@@ -113,6 +115,26 @@ describe('useShortcuts input handling', () => {
     expect(event.defaultPrevented).toBe(true);
   });
 
+  // The vim find line closes on Enter or Escape, so its input is gone before
+  // the key reaches the window: the key was still typed in it.
+  it.each([
+    ['Enter', 'onToggleToolbar'],
+    ['Escape', 'onEscape'],
+  ] as const)('skips %s typed in an input its own handler removes', (key, action) => {
+    const handler = vi.fn();
+    render(<ShortcutHarness actions={{ [action]: handler }} />);
+    const field = document.createElement('input');
+    document.body.append(field);
+    field.focus();
+    field.addEventListener('keydown', () => field.remove());
+
+    const event = keyboardEventFor(field, { key });
+
+    expect(document.activeElement).toBe(document.body);
+    expect(handler).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+  });
+
   it('preserves mouse defaults when a contextual shortcut declines the action', () => {
     localStorage.setItem('customShortcuts', JSON.stringify({ onHighlightSelection: ['MouseX1'] }));
     const onHighlightSelection = vi.fn(() => false);
@@ -139,6 +161,50 @@ describe('useShortcuts input handling', () => {
 
     expect(onHighlightSelection).toHaveBeenCalledOnce();
     expect(events.map((event) => event.defaultPrevented)).toEqual([false, true, false]);
+  });
+
+  // The highlight button in the Read Aloud player and the media notification
+  // (#6060) runs whichever highlight its binding names, for the book it plays.
+  it('runs the action the highlight button is bound to', async () => {
+    const onTTSHighlightSentence = vi.fn();
+    const onTTSHighlightParagraph = vi.fn();
+    const { unmount } = render(
+      <ShortcutHarness actions={{ onTTSHighlightSentence, onTTSHighlightParagraph }} />,
+    );
+
+    await eventDispatcher.dispatch('shortcut-button', {
+      key: MEDIA_HIGHLIGHT_KEY,
+      bookKey: 'book-1',
+    });
+    expect(onTTSHighlightSentence).toHaveBeenCalledOnce();
+    expect((onTTSHighlightSentence.mock.calls[0]![0] as MessageEvent).data.bookKey).toBe('book-1');
+    expect(onTTSHighlightParagraph).not.toHaveBeenCalled();
+    unmount();
+
+    localStorage.setItem(
+      'customShortcuts',
+      JSON.stringify({
+        onTTSHighlightSentence: ['shift+m'],
+        onTTSHighlightParagraph: [MEDIA_HIGHLIGHT_KEY],
+      }),
+    );
+    render(<ShortcutHarness actions={{ onTTSHighlightSentence, onTTSHighlightParagraph }} />);
+    await eventDispatcher.dispatch('shortcut-button', { key: MEDIA_HIGHLIGHT_KEY });
+    expect(onTTSHighlightSentence).toHaveBeenCalledOnce();
+    expect(onTTSHighlightParagraph).toHaveBeenCalledOnce();
+  });
+
+  it('leaves the highlight button to a binding being recorded', async () => {
+    const onTTSHighlightSentence = vi.fn();
+    render(<ShortcutHarness actions={{ onTTSHighlightSentence }} />);
+    const recorder = document.createElement('div');
+    recorder.dataset['shortcutRecording'] = 'true';
+    document.body.append(recorder);
+
+    await eventDispatcher.dispatch('shortcut-button', { key: MEDIA_HIGHLIGHT_KEY });
+
+    recorder.remove();
+    expect(onTTSHighlightSentence).not.toHaveBeenCalled();
   });
 
   it('requires a modifier for direct iframe shortcuts from inputs', () => {
@@ -170,6 +236,35 @@ describe('useShortcuts input handling', () => {
 
     expect(modifiedHandled).toBe(true);
     expect(onOpenCommandPalette).toHaveBeenCalledOnce();
+  });
+
+  // Enter on a sidebar row (a bookmark, a search result) both opened the row
+  // and toggled the toolbar, which then took focus from the destination.
+  it.each(['Enter', ' '])('leaves %j on a role="button" element to the element', (key) => {
+    localStorage.setItem(
+      'customShortcuts',
+      JSON.stringify({ onToggleToolbar: ['Enter'], onGoRight: [' '] }),
+    );
+    const onToggleToolbar = vi.fn();
+    const onGoRight = vi.fn();
+    render(<ShortcutHarness actions={{ onToggleToolbar, onGoRight }} />);
+    const row = document.createElement('li');
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
+    document.body.appendChild(row);
+    const plain = document.createElement('div');
+    document.body.appendChild(plain);
+    try {
+      keyboardEventFor(row, { key });
+      expect(onToggleToolbar).not.toHaveBeenCalled();
+      expect(onGoRight).not.toHaveBeenCalled();
+
+      keyboardEventFor(plain, { key });
+      expect(onToggleToolbar.mock.calls.length + onGoRight.mock.calls.length).toBe(1);
+    } finally {
+      row.remove();
+      plain.remove();
+    }
   });
 
   it('preserves iframe button activation while allowing noninteractive shortcuts', () => {

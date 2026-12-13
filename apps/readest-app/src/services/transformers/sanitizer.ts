@@ -31,6 +31,53 @@ const BOOK_URI_REGEXP =
 const FRAGMENT_URI_REGEXP =
   /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|blob):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
 
+// Outlined lettering and SVG math draw each glyph as a <use> instance of a
+// path in the same document. DOMPurify drops every <use> because one can load
+// another document, so keep a <use> only when all its references are
+// fragments of this document. Runs on DOMPurify's inert output, before render.
+const removeNonLocalUses = (root: Element) => {
+  for (const use of root.querySelectorAll('use')) {
+    const references = [
+      use.getAttribute('href'),
+      use.getAttributeNS('http://www.w3.org/1999/xlink', 'href'),
+    ].filter((href) => href !== null);
+    if (!references.length || references.some((href) => !/^#[^\s#]+$/.test(href))) {
+      use.remove();
+    }
+  }
+};
+
+// Books embed figures as <object data="fig.svg" type="image/svg+xml">SVG</object>.
+// An object loads an active document, so none is kept: one that shows an image
+// from the book (a blob: resource with an image type, or a data:image/ URL)
+// becomes an <img>, which renders SVG inertly, with the fallback text as its alt
+// (shown if the image can't load); any other object leaves only its fallback
+// content. Runs on DOMPurify's inert output, before render.
+const replaceObjects = (root: Element) => {
+  for (const object of root.querySelectorAll('object')) {
+    const data = object.getAttribute('data') ?? '';
+    const type = object.getAttribute('type')?.toLowerCase() ?? '';
+    const isBookImage = data.startsWith('blob:')
+      ? type.startsWith('image/')
+      : data.startsWith('data:image/');
+    if (!isBookImage) {
+      // a loop, not replaceWith(...childNodes): a huge fallback would overflow
+      // the call stack, and a throw here leaves the chapter unsanitized
+      while (object.firstChild) object.before(object.firstChild);
+      object.remove();
+      continue;
+    }
+    const img = object.ownerDocument.createElement('img');
+    for (const { name, value } of object.attributes) {
+      if (name !== 'data' && name !== 'type') img.setAttribute(name, value);
+    }
+    img.setAttribute('src', data);
+    const alt = object.textContent?.replace(/\s+/g, ' ').trim();
+    if (alt) img.setAttribute('alt', alt);
+    object.replaceWith(img);
+  }
+};
+
 // Markup copied out of a book document into the app window (the table viewer,
 // paragraph mode) would run there with the app's privileges, and a `<style>`
 // would restyle the whole app, so it is sanitized again on the way in.
@@ -56,11 +103,13 @@ export const sanitizerTransformer: Transformer = {
 
     const sanitized = DOMPurify.sanitize(result, {
       WHOLE_DOCUMENT: true,
-      FORBID_TAGS: ['script', 'iframe', 'object', 'embed'],
+      FORBID_TAGS: ['script', 'iframe', 'embed'],
       FORBID_ATTR: ['srcdoc'],
       ALLOWED_URI_REGEXP: BOOK_URI_REGEXP,
-      ADD_TAGS: ['link', 'meta'],
-      ADD_ATTR: (attributeName: string) => {
+      // every <object> is replaced by replaceObjects below
+      ADD_TAGS: ['link', 'meta', 'use', 'object'],
+      ADD_ATTR: (attributeName: string, tagName: string) => {
+        if (tagName === 'object' && attributeName === 'data') return true;
         const attrWhitelist = [
           'xmlns',
           'http-equiv',
@@ -83,7 +132,9 @@ export const sanitizerTransformer: Transformer = {
         );
       },
       RETURN_DOM: true,
-    });
+    }) as Element;
+    removeNonLocalUses(sanitized);
+    replaceObjects(sanitized);
 
     const serializer = new XMLSerializer();
     let serialized = serializer.serializeToString(sanitized);
@@ -133,10 +184,12 @@ export function sanitizeSvg(content: string): string {
   DOMPurify.sanitize(doc.documentElement, {
     IN_PLACE: true,
     USE_PROFILES: { svg: true, svgFilters: true },
+    ADD_TAGS: ['use'],
     FORBID_TAGS: ['script', 'foreignObject', 'iframe', 'object', 'embed'],
     FORBID_ATTR: ['srcdoc'],
     ALLOWED_URI_REGEXP:
       /^(?:(?:(?:f|ht)tps?|mailto|tel|blob|data):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
   });
+  removeNonLocalUses(doc.documentElement);
   return new XMLSerializer().serializeToString(doc.documentElement);
 }

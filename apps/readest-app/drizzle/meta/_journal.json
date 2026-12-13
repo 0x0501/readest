@@ -281,6 +281,48 @@
       "when": 41,
       "tag": "local_009_repoint_crosspoint_documents",
       "breakpoints": false
+    },
+    {
+      "version": "7",
+      "breakpoints": false,
+      "idx": 40,
+      "when": 42,
+      "tag": "030_add_book_config_tts_packs"
+    },
+    {
+      "version": "7",
+      "breakpoints": false,
+      "idx": 41,
+      "when": 43,
+      "tag": "031_add_book_original_filename"
+    },
+    {
+      "version": "7",
+      "breakpoints": false,
+      "idx": 42,
+      "when": 44,
+      "tag": "032_add_vocabulary"
+    },
+    {
+      "version": "7",
+      "breakpoints": false,
+      "idx": 43,
+      "when": 45,
+      "tag": "033_add_book_notes_crosspoint"
+    },
+    {
+      "version": "7",
+      "breakpoints": false,
+      "idx": 44,
+      "when": 46,
+      "tag": "036_stat_pages_keep_ext"
+    },
+    {
+      "version": "7",
+      "breakpoints": false,
+      "idx": 45,
+      "when": 47,
+      "tag": "local_010_repoint_vocabulary"
     }
   ]
 }

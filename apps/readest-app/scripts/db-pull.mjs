@@ -81,6 +81,7 @@ try {
   //    than raising, and a passkey lookup by credential returns whatever row
   //    came first.
   schema = schema.replaceAll('credentialId', 'credentialID');
+  schema = schema.replaceAll(/\.op\(["'](?:text|uuid|timestamptz)_ops["']\)/g, '');
 
   // The archive-state CHECK is a literal SQL expression; drizzle-kit emits
   // an unused callback argument that fails the app's noUnusedParameters check.

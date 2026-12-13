@@ -8,6 +8,7 @@ import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/hooks/useTheme';
 import { useThemeStore } from '@/store/themeStore';
+import { useReaderStore } from '@/store/readerStore';
 import { useQuotaStats } from '@/hooks/useQuotaStats';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useUserActions } from '@/hooks/useUserActions';
@@ -44,25 +45,33 @@ const ProfilePage = () => {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
+  const {
+    signingOut,
+    handleLogout,
+    handleResetPassword,
+    handleConfirmDelete,
+    handleDeleteAllBooks,
+  } = useUserActions();
+
   useEffect(() => {
     if (!mounted) return;
 
     const isAuthenticated = user && token && appService;
-    if (isAuthenticated) return;
+    // Signing out opens the library, not the login page (#7726).
+    if (isAuthenticated || signingOut) return;
 
     const timer = setTimeout(() => {
       const redirect = searchParams?.get('redirect') || '/library';
-      router.push(`/auth?redirect=${encodeURIComponent(redirect)}`);
+      // Replace, so leaving the login page goes back to the opener (#7567).
+      router.replace(`/auth?redirect=${encodeURIComponent(redirect)}`);
     }, 1000);
 
     return () => clearTimeout(timer);
-  }, [mounted, user, token, appService, router, searchParams]);
+  }, [mounted, user, token, appService, router, searchParams, signingOut]);
 
   useTheme({ systemUIVisible: false });
 
-  const { quotas, userProfilePlan = 'free' } = useQuotaStats();
-  const { handleLogout, handleResetPassword, handleConfirmDelete, handleDeleteAllBooks } =
-    useUserActions();
+  const { quotas, userProfilePlan = 'free', customizationPurchased } = useQuotaStats();
 
   const handleGoBack = () => {
     if (showStorageManager) {
@@ -70,12 +79,17 @@ const ProfilePage = () => {
       refresh();
     } else if (showSharedLinksManager) {
       setShowSharedLinksManager(false);
-    } else if (showSyncManager) {
+    } else if (showSyncManager && searchParams?.get('section') !== 'sync') {
+      // Back returns to the account page only when Manage Sync was opened
+      // there. Opened at section=sync (the library's Sync Settings), Back
+      // leaves the page below.
       setShowSyncManager(false);
     } else if (showPasskeyManager) {
       setShowPasskeyManager(false);
     } else {
-      navigateBackFromProfile(router, searchParams?.get('redirect'));
+      // A book stays open beneath while this page sits over it (#6607).
+      const readerBeneath = Object.keys(useReaderStore.getState().viewStates).length > 0;
+      navigateBackFromProfile(router, searchParams?.get('redirect'), readerBeneath);
     }
   };
 
@@ -172,7 +186,10 @@ const ProfilePage = () => {
                   </div>
                 ) : showSyncManager ? (
                   <div className='flex flex-col gap-y-8 px-6'>
-                    <SyncCategoriesSection />
+                    <SyncCategoriesSection
+                      userPlan={userProfilePlan}
+                      customizationPurchased={customizationPurchased}
+                    />
                     <SyncPassphraseSection />
                   </div>
                 ) : showPasskeyManager ? (
@@ -183,6 +200,8 @@ const ProfilePage = () => {
                   <>
                     <div className='flex flex-col gap-y-8 px-6'>
                       <AccountActions
+                        userEmail={userEmail}
+                        planName={_(userPlanDetails.name)}
                         onLogout={handleLogout}
                         onResetPassword={handleResetPassword}
                         onConfirmDelete={handleDeleteWithMessage}

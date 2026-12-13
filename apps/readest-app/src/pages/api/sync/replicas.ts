@@ -1,12 +1,16 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { NextRequest, NextResponse } from 'next/server';
-import { and, asc, eq, gt, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, or, sql } from 'drizzle-orm';
+import { throttleSync } from '@/libs/syncThrottle';
 import { validateUserAndToken } from '@/libs/auth/verify';
 import { type Db, schema, withDb } from '@/libs/db';
 import { runMiddleware, corsAllMethods } from '@/utils/cors';
 import { validatePullBatch, validatePullParams, validatePushBatch } from '@/libs/replicaSyncServer';
 import type { ReplicaRow } from '@/types/replica';
 import { clientSafeMessage } from '@/libs/errors';
+
+// Most rows a batched pull returns for one kind.
+const PULL_LIMIT = 1000;
 
 const errorResponse = (status: number, code: string, message: string, offendingIndex?: number) =>
   NextResponse.json(
@@ -53,7 +57,7 @@ const pullReplicas = async (
       ),
     )
     .orderBy(asc(schema.replicas.updatedAtTs))
-    .limit(1000)) as unknown as ReplicaRow[];
+    .limit(PULL_LIMIT)) as unknown as ReplicaRow[];
 
 export async function POST(req: NextRequest) {
   return withDb(async (db) => {
@@ -61,6 +65,8 @@ export async function POST(req: NextRequest) {
     if (!user || !token) {
       return errorResponse(401, 'AUTH', 'Not authenticated');
     }
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
     let body: unknown;
     try {
       body = await req.json();
@@ -85,17 +91,39 @@ export async function POST(req: NextRequest) {
       if (cursors.length === 0) {
         return NextResponse.json({ results: [] }, { status: 200 });
       }
-      // Per-kind queries run in parallel: each is the same SELECT the
-      // single-kind GET issues, just dispatched together, collapsing N Worker
-      // invocations into 1. They share one connection, so Postgres runs them in
-      // sequence — the saving is round trips to the Worker, not database load.
       try {
-        const results = await Promise.all(
-          cursors.map(async ({ kind, since }) => ({
-            kind,
-            rows: await pullReplicas(db, user.id, kind, since),
-          })),
-        );
+        const rows = await db
+          .select(replicaColumns)
+          .from(schema.replicas)
+          .where(
+            and(
+              eq(schema.replicas.userId, user.id),
+              or(
+                ...cursors.map(({ kind, since }) =>
+                  and(
+                    eq(schema.replicas.kind, kind),
+                    since ? gt(schema.replicas.updatedAtTs, since) : undefined,
+                  ),
+                ),
+              ),
+            ),
+          )
+          .orderBy(asc(schema.replicas.updatedAtTs))
+          .limit(PULL_LIMIT);
+        const results =
+          rows.length < PULL_LIMIT
+            ? cursors.map(({ kind, since }) => ({
+                kind,
+                rows: rows.filter(
+                  (row) => row.kind === kind && (!since || row.updated_at_ts > since),
+                ),
+              }))
+            : await Promise.all(
+                cursors.map(async ({ kind, since }) => ({
+                  kind,
+                  rows: await pullReplicas(db, user.id, kind, since),
+                })),
+              );
         return NextResponse.json({ results }, { status: 200 });
       } catch (error) {
         console.error('batch pull replicas failed', { cursors, error });
@@ -152,6 +180,8 @@ export async function GET(req: NextRequest) {
       return errorResponse(401, 'AUTH', 'Not authenticated');
     }
 
+    const throttled = await throttleSync(user.id, 'other');
+    if (throttled) return throttled;
     const { searchParams } = new URL(req.url);
     const validation = validatePullParams(searchParams.get('kind'), searchParams.get('since'));
     if (!validation.ok) {
